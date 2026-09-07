@@ -297,6 +297,16 @@ export interface Entity {
 	// Set each frame by the AI: true if the entity has a path to the player.
 	// Reset to false at the top of the per-entity tick; the AI raises it.
 	hasPath: boolean;
+	// Sphere-only: welded into terrain by a build growth that laid a block
+	// inside it. Skips AI and physics entirely, so `hasPath` never rises and
+	// the despawn pass runs it to detonation on the no-path timer — the
+	// countdown needs no code of its own. Also drops out of
+	// `blockIntersectsEntity`, which is what lets the rest of the growth
+	// build straight through it.
+	trapped: boolean;
+	// Seconds since the weld, driving the one-shot blue flash and nothing
+	// else. Stops ticking once the flash is spent.
+	trapPulse: number;
 	// Non-null while a sphere runs its self-destruct sequence (see DeathState).
 	// Drives the red death overlay and suppresses re-despawn while it plays.
 	death: DeathState | null;
@@ -395,6 +405,38 @@ const SPHERE_DEATH_TINT_MAX = 0.8;
 const SPHERE_DEATH_TINT_R = 0.7;
 const SPHERE_DEATH_TINT_G = 0.08;
 const SPHERE_DEATH_TINT_B = 0.08;
+
+// Weld cue: a cold blue flash fired once, at the moment a sphere is caught.
+// One-shot rather than a held tint — the confirmation is the event, and a
+// sphere that stays lit competes with the red death ramp that follows it.
+const TRAPPED_TINT_R = 0.53;
+const TRAPPED_TINT_G = 0.81;
+const TRAPPED_TINT_B = 0.92;
+const TRAPPED_PULSE_SECONDS = 0.8;
+const TRAPPED_PULSE_ATTACK_SECONDS = 0.18;
+const TRAPPED_PULSE_START = 0.25;
+const TRAPPED_PULSE_PEAK = 0.65;
+
+/**
+ * Weld flash envelope: opens at medium, eases up to peak, then a cosine fall
+ * that settles on zero rather than clipping off. Returns 0 once spent, so the
+ * sphere sits untinted for the rest of its hold.
+ */
+function trappedPulseTint(elapsed: number): number {
+	if (elapsed >= TRAPPED_PULSE_SECONDS) return 0;
+	if (elapsed < TRAPPED_PULSE_ATTACK_SECONDS) {
+		const u = elapsed / TRAPPED_PULSE_ATTACK_SECONDS;
+		const eased = 1 - (1 - u) * (1 - u);
+		return (
+			TRAPPED_PULSE_START +
+			(TRAPPED_PULSE_PEAK - TRAPPED_PULSE_START) * eased
+		);
+	}
+	const u =
+		(elapsed - TRAPPED_PULSE_ATTACK_SECONDS) /
+		(TRAPPED_PULSE_SECONDS - TRAPPED_PULSE_ATTACK_SECONDS);
+	return TRAPPED_PULSE_PEAK * 0.5 * (1 + Math.cos(Math.PI * u));
+}
 
 // Breacher identity cue: a restrained orange wash whose slow pulse remains
 // readable without pretending to be final fire/particle art.
@@ -650,6 +692,8 @@ export class EntityManager {
 			age: 0,
 			noPathTimer: 0,
 			hasPath: false,
+			trapped: false,
+			trapPulse: 0,
 			death: null,
 			crush: null,
 		});
@@ -740,6 +784,11 @@ export class EntityManager {
 			// time toward despawn.
 			entity.hasPath = false;
 			if (entity.shape === Shape.Sphere) {
+				// Welded: no AI, no physics. Leaving `hasPath` false is what
+				// arms the countdown — the despawn pass does the rest. It
+				// stays collidable to nothing and dangerous to everything;
+				// the blast bubble arms it if the player comes near.
+				if (entity.trapped) continue;
 				const sphereMat = getSphereMaterial(entity.material);
 				entityAITick(
 					entity,
@@ -808,6 +857,9 @@ export class EntityManager {
 			const a = this.entities[i];
 			for (let j = i + 1; j < this.entities.length; j++) {
 				const b = this.entities[j];
+				// A welded sphere runs no physics at all, so it neither gets
+				// shoved out of its socket nor shoves anything else.
+				if (a.trapped || b.trapped) continue;
 				if (a.shape === Shape.Sphere && b.shape === Shape.Sphere) {
 					resolveSpherePair(a, b, ww);
 				} else if (a.shape === Shape.Sphere && b.shape === Shape.Cube) {
@@ -848,6 +900,10 @@ export class EntityManager {
 			const entity = this.entities[i];
 			entity.age += dt;
 			entity.noPathTimer = entity.hasPath ? 0 : entity.noPathTimer + dt;
+			// Ticked here rather than in Pass 1, which welded spheres skip.
+			if (entity.trapped && entity.trapPulse < TRAPPED_PULSE_SECONDS) {
+				entity.trapPulse += dt;
+			}
 
 			// Already self-destructing (spheres only): advance the clock and
 			// detonate + remove on completion. AI/physics keep running in their
@@ -1163,10 +1219,24 @@ export class EntityManager {
 
 	/**
 	 * Returns true if the block at `(bx, by, bz)` would overlap any entity.
+	 */
+	blockIntersectsEntity(bx: number, by: number, bz: number): boolean {
+		return this.untrappedSphereAtBlock(bx, by, bz) !== null;
+	}
+
+	/**
+	 * The sphere a block at `(bx, by, bz)` would overlap, or null. Builders
+	 * that weld rather than dodge need to know *which* sphere, not just that
+	 * there is one.
+	 *
+	 * Already-trapped spheres are invisible here: welding is what stops one
+	 * obstructing placement, so the rest of a growth builds straight through
+	 * it instead of leaving a sphere-shaped hole.
+	 *
 	 * Wrap-aware: shifts the block to the nearest wrapped copy relative to
 	 * each entity before testing, so placement near the world boundary works.
 	 */
-	blockIntersectsEntity(bx: number, by: number, bz: number): boolean {
+	untrappedSphereAtBlock(bx: number, by: number, bz: number): Entity | null {
 		const blockSize = this.world.blockSize;
 		const ww = this.world.widthChunks * CHUNK_SIZE * blockSize;
 		const hw = ww / 2;
@@ -1178,7 +1248,7 @@ export class EntityManager {
 		const halfBlock = blockSize / 2;
 
 		for (const entity of this.entities) {
-			if (entity.shape !== Shape.Sphere) continue;
+			if (entity.shape !== Shape.Sphere || entity.trapped) continue;
 
 			// Shift the block to the wrapped copy closest to this entity
 			let boxMinX = rawMinX;
@@ -1200,9 +1270,28 @@ export class EntityManager {
 			const dx = entity.x - cpX;
 			const dy = entity.y - cpY;
 			const dz = entity.z - cpZ;
-			if (dx * dx + dy * dy + dz * dz < r * r) return true;
+			if (dx * dx + dy * dy + dz * dz < r * r) return entity;
 		}
-		return false;
+		return null;
+	}
+
+	/**
+	 * Weld a sphere into the build: it stops moving, stops pursuing, and stops
+	 * obstructing placement. Nothing schedules its end here — dropping out of
+	 * the AI pass leaves `hasPath` false, and the despawn pass turns that into
+	 * the ordinary telegraphed detonation.
+	 */
+	trapSphere(entity: Entity): void {
+		entity.trapped = true;
+		entity.trapPulse = 0;
+		entity.vx = 0;
+		entity.vy = 0;
+		entity.vz = 0;
+		entity.attached = false;
+		// Physics stops refreshing this, and the despawn pass reads it to cut
+		// the fuse short. Clearing it means a weld always gets the full
+		// telegraph rather than inheriting a contact from the frame it landed.
+		entity.touchedPlayer = false;
 	}
 
 	despawn(id: number): void {
@@ -1544,6 +1633,11 @@ export class EntityManager {
 			effectG = SPHERE_DEATH_TINT_G;
 			effectB = SPHERE_DEATH_TINT_B;
 			effectStrength = sphereDeathTint(entity.death);
+		} else if (entity.trapped) {
+			effectR = TRAPPED_TINT_R;
+			effectG = TRAPPED_TINT_G;
+			effectB = TRAPPED_TINT_B;
+			effectStrength = trappedPulseTint(entity.trapPulse);
 		} else if (entity.traits.includes(Trait.Breacher)) {
 			effectR = BREACHER_TINT_R;
 			effectG = BREACHER_TINT_G;

@@ -1,11 +1,6 @@
 /**
  * Entity AI — per-tick behavior dispatch based on entity.role.
  *
- * AI writes to entity velocity; physics (run after AI) integrates velocity
- * into position and resolves collisions. Mirrors the player's thrust+drag
- * model from movement.ts so rusher speed/feel lands near the player's own.
- *
- * Currently only Role.Rush is implemented. Zone and Crush dispatch to no-ops.
  */
 
 import type { Entity } from './entity';

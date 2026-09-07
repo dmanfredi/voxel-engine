@@ -100,11 +100,13 @@ The player's interface to the world. **Tools** are singletons held in `gameState
 
 The renderer is its own pipeline (no texture sampling, no fog, hardcoded shader color) — much simpler than the entity pipeline because projectiles are short-lived markers, not lit geometry.
 
+**Welding** is the counter to sphere enemies, and lives in the growth loop rather than in any combat system. A growth cell that lands inside a sphere sets `entity.trapped` (via `untrappedSphereAtBlock` → `trapSphere`) instead of skipping the cell: the sphere stops pursuing, stops running physics, and drops out of `blockIntersectsEntity`, so the rest of the structure closes over it. Any contact welds — there is no coverage threshold. Nothing schedules the aftermath; a trapped sphere never raises `hasPath`, so the existing no-path despawn runs it to its ordinary telegraphed detonation. See `notes/systems/growth-and-build-projectiles.md`.
+
 See `notes/systems/projectile-and-tool-system.md` for the full design rationale, deferred work, and tuning surface.
 
 ### Block Placement (src/placement.ts)
 
-`world.setBlock` is the low-level mutation primitive (for terrain gen, chunk streaming, block breaking — anything without gameplay rules). **Gameplay-driven placement** (right-click, auto-scaffold, future enemy AI) goes through `tryPlaceBlock(world, entityManager, bx, by, bz, blockId)`, which currently rejects placements that would overlap an entity. When adding new block-placing code paths, use `tryPlaceBlock` unless you specifically need to bypass the rules. Placers that lay down many cells per frame (the growth manager) instead pair `canPlaceBlock` — a non-mutating rule check, stricter than `tryPlaceBlock`, which overwrites — with a single flow-field invalidation for the whole batch.
+`world.setBlock` is the low-level mutation primitive (for terrain gen, chunk streaming, block breaking — anything without gameplay rules). **Gameplay-driven placement** (right-click, auto-scaffold, future enemy AI) goes through `tryPlaceBlock(world, entityManager, bx, by, bz, blockId)`, which currently rejects placements that would overlap an entity. When adding new block-placing code paths, use `tryPlaceBlock` unless you specifically need to bypass the rules. Placers that lay down many cells per frame (the growth manager) instead pair a non-mutating rule check — `canPlaceBlock`, stricter than `tryPlaceBlock`, which overwrites — with a single flow-field invalidation for the whole batch. `cellIsFree` is that check with the entity rule omitted, for the one placer that resolves entity overlap itself rather than avoiding it (see **Welding** below).
 
 ### Shaders
 

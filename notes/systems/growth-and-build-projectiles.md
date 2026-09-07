@@ -61,10 +61,46 @@ the flag sits with the plan. It also means flight time doubles as throw range
 for anything freestanding, which is the dial that keeps long-range placement
 honest.
 
+## Welding
+
+A growth cell that lands inside a sphere traps it instead of skipping it. The
+sphere stops pursuing, stops running physics, and stops obstructing placement —
+so the rest of the plan closes over it rather than leaving a sphere-shaped hole.
+This is the counter to spheres, and it is deliberately not a damage system: the
+player aims a structure, and neutralising the enemy is a consequence of the
+structure landing.
+
+**Any contact is enough — there is no coverage threshold.** The obvious design
+is to measure how much of the sphere got covered and trap past some fraction,
+which needs a per-growth overlap tally and a tuning constant, and still can't
+tell a lid resting on top from a shell closing around. None of it is worth
+building, for two reasons. A sphere welded by a single grazing cell is still
+welded *into terrain* — floating is native here, so a sphere stuck under a lone
+slab reads as part of the build rather than as a bug. And the mechanic pays for
+itself: a welded sphere still runs its no-path timer and still detonates, so
+whatever caught it eats the crater. Trapping one by accident already costs
+something, which is the balancing a threshold would otherwise have to do.
+
+**No new lifecycle.** Welding schedules nothing. Dropping out of the AI pass
+leaves `hasPath` false, and the existing despawn path turns that into the
+ordinary telegraphed detonation — the red ramp and the blast are machinery that
+was already there, and the blue weld flash is a one-shot riding the same tint
+channel. The flash fires on the catch and is gone well before the ramp starts:
+holding the blue would put a second persistent tint in front of the one that
+actually warns you. The one thing to know is that
+the blast bubble outranks the no-path timer in the despawn condition order, so
+a sphere welded close to the player arms on proximity almost immediately.
+Trapping is a ranged play; it is not a panic button at arm's length.
+
+**A welded sphere is not terrain.** It runs no collision of any kind, so the
+player passes through it. That is intended — it is a static threat mid-countdown,
+not scenery, and walking into one is supposed to be a mistake rather than a wall.
+
 ## Deferred
 
 - No cancellation, no re-planning, no cap on concurrent growths.
-- Build projectiles phase through enemies. This is the seam where a trap/cage
-  planner eventually lives.
+- Welding is sphere-only, and only from growths. Instant `BuildProfile`
+  placement and auto-scaffold still route through `tryPlaceBlock`, which
+  dodges enemies as before.
 - Cells appear instantly. `../proposals/cube-tip-placement-animation.md`
   describes the settling animation that would plug in here.

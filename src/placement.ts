@@ -50,3 +50,21 @@ export function canPlaceBlock(
 	if (entityManager.blockIntersectsEntity(bx, by, bz)) return false;
 	return true;
 }
+
+/**
+ * World-geometry half of `canPlaceBlock`, with the entity rule left out.
+ *
+ * For placers that answer entity overlap themselves instead of avoiding it: a
+ * build growth welds the sphere it runs into and then builds through it, which
+ * is the opposite of what the entity rule decides. Keeping the two halves
+ * separable puts that policy at the one call site that holds it, rather than
+ * adding a mode flag here.
+ */
+export function cellIsFree(
+	world: World,
+	bx: number,
+	by: number,
+	bz: number,
+): boolean {
+	return world.getBlock(bx, by, bz) === AIR;
+}

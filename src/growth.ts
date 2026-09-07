@@ -22,7 +22,7 @@
  */
 
 import type { BlockId } from './block';
-import { canPlaceBlock } from './placement';
+import { cellIsFree } from './placement';
 import type { EntityManager } from './entity';
 import type { Tool } from './tool';
 import type { VoxelCoord } from './projectile';
@@ -193,14 +193,10 @@ export class GrowthManager {
 				g.cursor++;
 				budget--;
 
-				// Occupied, entity-blocked, or inside the player: skip without
-				// charging and keep going. Holes are acceptable; stopping at the
-				// first obstruction would make spans unusable near clutter.
-				if (
-					!canPlaceBlock(this.world, this.entityManager, bx, by, bz)
-				) {
-					continue;
-				}
+				// Occupied or inside the player: skip without charging and
+				// keep going. Holes are acceptable; stopping at the first
+				// obstruction would make spans unusable near clutter.
+				if (!cellIsFree(this.world, bx, by, bz)) continue;
 				if (this.callbacks.blockedByPlayer(bx, by, bz)) continue;
 
 				// Charge only for cells that are definitely going to land.
@@ -209,9 +205,24 @@ export class GrowthManager {
 					break;
 				}
 
+				// An enemy in the way gets welded rather than dodged: the
+				// block lands inside it, it stops obstructing, and the rest of
+				// the plan encloses it instead of leaving a hole around it.
+				//
+				// Any contact is enough — no coverage threshold. A weld is
+				// self-limiting because a welded sphere still detonates on its
+				// no-path timer and craters whatever caught it, so trapping one
+				// by accident costs part of the structure that did it.
+				const caught = this.entityManager.untrappedSphereAtBlock(
+					bx,
+					by,
+					bz,
+				);
+				if (caught !== null) this.entityManager.trapSphere(caught);
+
 				// Direct rather than via tryPlaceBlock: the rules were just
-				// checked by canPlaceBlock, and the flow field is invalidated
-				// once for the whole frame below instead of once per cell.
+				// checked above, and the flow field is invalidated once for the
+				// whole frame below instead of once per cell.
 				this.world.setBlock(bx, by, bz, g.profile.blockId);
 				placed++;
 				if (bx < minBX) minBX = bx;

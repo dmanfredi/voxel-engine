@@ -52,13 +52,9 @@ export function canPlaceBlock(
 }
 
 /**
- * World-geometry half of `canPlaceBlock`, with the entity rule left out.
- *
- * For placers that answer entity overlap themselves instead of avoiding it: a
- * build growth welds the sphere it runs into and then builds through it, which
- * is the opposite of what the entity rule decides. Keeping the two halves
- * separable puts that policy at the one call site that holds it, rather than
- * adding a mode flag here.
+ * World-geometry half of `canPlaceBlock`, entity rule omitted — for placers
+ * that answer entity overlap themselves. A growth welds what it hits and builds
+ * through it, the opposite of what the entity rule would decide.
  */
 export function cellIsFree(
 	world: World,

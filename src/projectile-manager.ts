@@ -29,6 +29,7 @@ import type {
 	ProjectileRenderer,
 	ProjectileRenderData,
 } from './projectile-renderer';
+import type { EntityManager } from './entity';
 import type { Tool } from './tool';
 import type { World } from './world';
 import {
@@ -83,6 +84,7 @@ export class ProjectileManager {
 	private renderDatas: ProjectileRenderData[] = [];
 
 	private readonly world: World;
+	private readonly entityManager: EntityManager;
 	private readonly callbacks: ProjectileManagerCallbacks;
 	private readonly worldWidthUnits: number;
 
@@ -106,11 +108,13 @@ export class ProjectileManager {
 
 	constructor(
 		world: World,
+		entityManager: EntityManager,
 		callbacks: ProjectileManagerCallbacks,
 		device: GPUDevice,
 		renderer: ProjectileRenderer,
 	) {
 		this.world = world;
+		this.entityManager = entityManager;
 		this.callbacks = callbacks;
 		this.worldWidthUnits = world.widthChunks * CHUNK_SIZE * world.blockSize;
 		this.worldWidthCells = world.widthChunks * CHUNK_SIZE;
@@ -233,6 +237,14 @@ export class ProjectileManager {
 			let maxBY = -Infinity;
 			let maxBZ = -Infinity;
 			let impacted = false;
+			// Impact was an entity, not terrain. An entity occupies its cell
+			// without filling it, so the site is air — which is why the build
+			// site gets shifted below.
+			let impactedEntity = false;
+			// Mine bolt ran into an entity. Terminates the flight, but only
+			// after the current sub-step's sweep, so the tick still breaks
+			// whatever terrain it was already overlapping.
+			let stoppedByEntity = false;
 			let impactX = 0;
 			let impactY = 0;
 			let impactZ = 0;
@@ -260,11 +272,25 @@ export class ProjectileManager {
 					// reached first.
 					let bestCell = -1;
 					let bestDistance = Infinity;
+					let bestSolid = false;
 					for (let c = 0; c < cellCount; c++) {
 						const bx = this.cellScratch[3 * c];
 						const by = this.cellScratch[3 * c + 1];
 						const bz = this.cellScratch[3 * c + 2];
-						if (!this.world.isSolid(bx, by, bz)) continue;
+						// An entity stops a bolt the way terrain does. Solidity
+						// is tested first so the entity query only runs on cells
+						// terrain has not already claimed.
+						const solid = this.world.isSolid(bx, by, bz);
+						if (
+							!solid &&
+							!this.entityManager.blockIntersectsEntity(
+								bx,
+								by,
+								bz,
+							)
+						) {
+							continue;
+						}
 						const ddx = bx - preX;
 						const ddy = by - preY;
 						const ddz = bz - preZ;
@@ -272,10 +298,12 @@ export class ProjectileManager {
 						if (d < bestDistance) {
 							bestDistance = d;
 							bestCell = c;
+							bestSolid = solid;
 						}
 					}
 					if (bestCell >= 0) {
 						impacted = true;
+						impactedEntity = !bestSolid;
 						impactX = this.cellScratch[3 * bestCell];
 						impactY = this.cellScratch[3 * bestCell + 1];
 						impactZ = this.cellScratch[3 * bestCell + 2];
@@ -299,7 +327,17 @@ export class ProjectileManager {
 					const by = this.cellScratch[3 * c + 1];
 					const bz = this.cellScratch[3 * c + 2];
 					const id = this.world.getBlock(bx, by, bz);
-					if (id === AIR) continue;
+					if (id === AIR) {
+						// Nothing here to break, but an entity standing in it
+						// ends the flight — a mine bolt carries no answer for
+						// something it cannot consume.
+						if (
+							this.entityManager.blockIntersectsEntity(bx, by, bz)
+						) {
+							stoppedByEntity = true;
+						}
+						continue;
+					}
 					const props = blockRegistry.get(id);
 					if (!props) continue;
 					this.world.setBlock(bx, by, bz, AIR);
@@ -313,7 +351,7 @@ export class ProjectileManager {
 					p.strength -= props.hardness;
 				}
 
-				if (p.strength <= 0) break;
+				if (stoppedByEntity || p.strength <= 0) break;
 			}
 
 			// Cell the bolt came to rest in — the struck cell, or wherever its
@@ -326,6 +364,13 @@ export class ProjectileManager {
 				restX = Math.floor(p.position[0] / bs);
 				restY = Math.floor(p.position[1] / bs);
 				restZ = Math.floor(p.position[2] / bs);
+			} else if (impactedEntity) {
+				// Seat the plan one cell deeper along travel. Planners clear the
+				// impact cell because terrain fills it; an entity does not, so
+				// unshifted a structure stops against the enemy instead of in it.
+				restX = impactX - this.normalScratch[0];
+				restY = impactY - this.normalScratch[1];
+				restZ = impactZ - this.normalScratch[2];
 			}
 
 			// Keep coordinates unwrapped during sub-stepping so a seam-crossing
@@ -335,7 +380,11 @@ export class ProjectileManager {
 
 			// One condition for both resolving and disposing, so a build can
 			// never be dropped by a disposal path that forgot to resolve it.
-			const disposing = impacted || p.strength <= 0 || lifetimeExpired;
+			const disposing =
+				impacted ||
+				stoppedByEntity ||
+				p.strength <= 0 ||
+				lifetimeExpired;
 
 			if (brokenCount > 0) {
 				this.callbacks.onBlocksBroken(

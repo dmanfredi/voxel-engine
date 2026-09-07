@@ -8,12 +8,13 @@
  * Hardness/strength rule (encoded in ProjectileManager, surfaced here
  * only by `strength`):
  * - Sweep-break: every solid cell the hitbox overlaps in a tick breaks — a
- *   projectile never stops without destroying what it touches.
+ *   projectile never stops against terrain without destroying it. An entity
+ *   is the exception: nothing there to consume, so the bolt just stops.
  * - Strength decrements by each broken block's hardness. The whole tick's
  *   overlap breaks before the strength ≤ 0 check, so strength is a soft cap
  *   that rounds up to the last full sweep rather than cutting a slice short.
- * - Disposes when: (a) strength ≤ 0 after a sweep, (b) age exceeds
- *   maxLifetime.
+ * - Disposes when: (a) strength ≤ 0 after a sweep, (b) an entity blocked it,
+ *   (c) age exceeds maxLifetime.
  */
 
 import type { Tool } from './tool';
@@ -29,14 +30,19 @@ export type VoxelCoord = readonly [number, number, number];
  * travel.
  */
 export enum ProjectileEffect {
-	/** Sweep-break every overlapped cell; `strength` gates penetration depth. */
+	/**
+	 * Sweep-break every overlapped cell; `strength` gates penetration depth.
+	 * An entity ends the flight, but only after that sweep lands, so the tick
+	 * still takes the terrain it had already reached.
+	 */
 	Mine,
 	/**
-	 * Stop dead at the first solid contact and hand the site to the growth
-	 * system, which also gets handed the end of the flight path if nothing was
-	 * ever touched — whether that faceless site builds anything is the growth
-	 * profile's call. `strength` is unread: a build projectile carries no
-	 * mining budget, it just needs to arrive.
+	 * Stop dead at the first contact — terrain or entity — and hand the site
+	 * to the growth system, which also gets handed the end of the flight path
+	 * if nothing was ever touched; whether that faceless site builds anything
+	 * is the growth profile's call. An entity site reports one cell deeper along
+	 * travel, so structures grow into enemies rather than stop against them.
+	 * `strength` is unread: a build projectile just needs to arrive.
 	 */
 	Build,
 }

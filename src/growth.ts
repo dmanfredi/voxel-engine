@@ -205,14 +205,9 @@ export class GrowthManager {
 					break;
 				}
 
-				// An enemy in the way gets welded rather than dodged: the
-				// block lands inside it, it stops obstructing, and the rest of
-				// the plan encloses it instead of leaving a hole around it.
-				//
-				// Any contact is enough — no coverage threshold. A weld is
-				// self-limiting because a welded sphere still detonates on its
-				// no-path timer and craters whatever caught it, so trapping one
-				// by accident costs part of the structure that did it.
+				// An enemy in the way gets welded rather than dodged: the block
+				// lands inside it, it stops obstructing, and the rest of the
+				// plan encloses it. Any contact is enough, deliberately.
 				const caught = this.entityManager.untrappedSphereAtBlock(
 					bx,
 					by,

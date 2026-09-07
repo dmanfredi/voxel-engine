@@ -70,6 +70,30 @@ This is the counter to spheres, and it is deliberately not a damage system: the
 player aims a structure, and neutralising the enemy is a consequence of the
 structure landing.
 
+**Projectiles reach the sphere by extending one question, not by gaining a
+collision system.** The sub-step loop already asks whether a cell is solid; an
+entity-occupied cell now answers yes. A mine bolt stops there (it carries no
+answer for something it cannot consume, so it terminates after that sweep lands,
+keeping the terrain it had already reached); a build bolt takes it as its impact
+site, and because the site is expressed as a voxel cell, the impact normal and
+the whole `ImpactContext` need no new shape.
+
+**The build site is reported one cell deeper along travel than the struck
+cell.** Planners seat themselves clear of the impact cell because terrain
+*fills* it, and burying a layer would quietly deliver less structure than the
+name promises. An entity occupies its cell without filling it, so that
+reasoning inverts: unshifted, a structure stops dead against the enemy and grows
+into empty space in front of it — the same wrap-around failure the welding rule
+exists to remove, displaced by one cell. Shifting puts the struck cell *inside*
+the plan, and since that cell is entity-occupied by the very selection that
+chose it, at least one placed cell always lands in the sphere. For the cube
+planner the shift moves its far layer exactly onto the struck cell, so the weld
+is guaranteed by construction rather than by geometry working out.
+
+This is also why nothing welds on projectile impact. Growing into the shape is
+what welds; there is one path, so a planner written later inherits the mechanic
+for free and there is no second rule to keep in agreement with the first.
+
 **Any contact is enough — there is no coverage threshold.** The obvious design
 is to measure how much of the sphere got covered and trap past some fraction,
 which needs a per-growth overlap tally and a tuning constant, and still can't

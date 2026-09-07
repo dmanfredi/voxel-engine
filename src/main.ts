@@ -955,6 +955,7 @@ async function main(): Promise<void> {
 	// the callback is safe even though it's defined further down.
 	const projectileManager = new ProjectileManager(
 		world,
+		entityManager,
 		{
 			onBuildImpact: (ctx, sourceTool) => {
 				// Non-null by construction: defineTool asserts that only a tool

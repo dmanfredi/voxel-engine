@@ -1,3 +1,9 @@
+import {
+	SHARED_UNIFORMS_WGSL,
+	SRGB_TO_LINEAR_WGSL,
+	TONEMAP_WGSL,
+} from './shared';
+
 // Void floor — placeholder visuals for the void hazard. Flat translucent
 // horizontal quads, one per band boundary, so the rising void and its layers
 // are visible while tuning. These are debug fills; the real fuzzy black-chasm
@@ -7,14 +13,9 @@
 // Each plane is a large quad centered on the player's X/Z.
 
 const VoidFloorShader = /*wgsl*/ `
-	struct Uniforms {
-		matrix: mat4x4f,
-		eyePosition: vec3f,
-		shininess: f32,
-		specularStrength: f32,
-		fogStart: f32,
-		fogEnd: f32,
-	}
+	${SHARED_UNIFORMS_WGSL}
+	${SRGB_TO_LINEAR_WGSL}
+	${TONEMAP_WGSL}
 
 	struct Plane {
 		// x=centerX, y=planeY, z=centerZ, w=halfExtent
@@ -50,7 +51,9 @@ const VoidFloorShader = /*wgsl*/ `
 	@fragment fn fs(inp: VSOutput) -> @location(0) vec4f {
 		// Premultiplied output to match the one / one-minus-src-alpha blend.
 		let a = inp.color.a;
-		return vec4f(inp.color.rgb * a, a);
+		let mapped = applyTonemap(srgbToLinear(inp.color.rgb), uni.exposure, uni.tonemapMode);
+		// Tonemap straight RGB before premultiplying; alpha remains coverage.
+		return vec4f(mapped * a, a);
 	}
 `;
 

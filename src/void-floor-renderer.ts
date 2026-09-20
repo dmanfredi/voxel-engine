@@ -11,6 +11,7 @@
  * ignored because a huge flat fill reads identically across the seam.
  */
 
+import { msaaVariants } from './render-config';
 import VoidFloorShader from './shader/void-floor';
 
 // Per-plane uniform: vec4f params (centerX, planeY, centerZ, halfExtent) + vec4f color.
@@ -25,7 +26,7 @@ interface VoidPlaneSlot {
 }
 
 export interface VoidFloorRenderer {
-	pipeline: GPURenderPipeline;
+	pipelines: Record<number, GPURenderPipeline>;
 	/** Shared with the main voxel pipeline — VP matrix lives in binding 0. */
 	sharedBindGroup0: GPUBindGroup;
 	slots: VoidPlaneSlot[];
@@ -40,7 +41,7 @@ export interface VoidPlane {
 
 export function initVoidFloorRenderer(
 	device: GPUDevice,
-	presentationFormat: GPUTextureFormat,
+	targetFormat: GPUTextureFormat,
 	mainGroup0BGL: GPUBindGroupLayout,
 	sharedBindGroup0: GPUBindGroup,
 ): VoidFloorRenderer {
@@ -65,40 +66,42 @@ export function initVoidFloorRenderer(
 		bindGroupLayouts: [mainGroup0BGL, group1Layout],
 	});
 
-	const pipeline = device.createRenderPipeline({
-		label: 'void floor pipeline',
-		layout: pipelineLayout,
-		vertex: { module, entryPoint: 'vs' },
-		fragment: {
-			module,
-			entryPoint: 'fs',
-			targets: [
-				{
-					format: presentationFormat,
-					blend: {
-						color: {
-							srcFactor: 'one',
-							dstFactor: 'one-minus-src-alpha',
-						},
-						alpha: {
-							srcFactor: 'one',
-							dstFactor: 'one-minus-src-alpha',
+	const pipelines = msaaVariants((sampleCount) =>
+		device.createRenderPipeline({
+			label: 'void floor pipeline',
+			layout: pipelineLayout,
+			vertex: { module, entryPoint: 'vs' },
+			fragment: {
+				module,
+				entryPoint: 'fs',
+				targets: [
+					{
+						format: targetFormat,
+						blend: {
+							color: {
+								srcFactor: 'one',
+								dstFactor: 'one-minus-src-alpha',
+							},
+							alpha: {
+								srcFactor: 'one',
+								dstFactor: 'one-minus-src-alpha',
+							},
 						},
 					},
-				},
-			],
-		},
-		// Horizontal quads viewed from above or below — no culling.
-		primitive: { topology: 'triangle-list', cullMode: 'none' },
-		// Depth test so terrain occludes; no write so planes don't block
-		// each other or anything drawn afterward.
-		depthStencil: {
-			depthWriteEnabled: false,
-			depthCompare: 'less',
-			format: 'depth24plus',
-		},
-	});
-
+				],
+			},
+			// Horizontal quads viewed from above or below — no culling.
+			primitive: { topology: 'triangle-list', cullMode: 'none' },
+			// Depth test so terrain occludes; no write so planes don't block
+			// each other or anything drawn afterward.
+			depthStencil: {
+				depthWriteEnabled: false,
+				depthCompare: 'less',
+				format: 'depth24plus',
+			},
+			multisample: { count: sampleCount },
+		}),
+	);
 	const slots: VoidPlaneSlot[] = [];
 	for (let i = 0; i < MAX_VOID_PLANES; i++) {
 		const buffer = device.createBuffer({
@@ -118,7 +121,7 @@ export function initVoidFloorRenderer(
 		});
 	}
 
-	return { pipeline, sharedBindGroup0, slots };
+	return { pipelines, sharedBindGroup0, slots };
 }
 
 /**
@@ -134,11 +137,12 @@ export function drawVoidFloor(
 	centerZ: number,
 	halfExtent: number,
 	planes: readonly VoidPlane[],
+	sampleCount: number,
 ): void {
 	const count = Math.min(planes.length, renderer.slots.length);
 	if (count === 0) return;
 
-	pass.setPipeline(renderer.pipeline);
+	pass.setPipeline(renderer.pipelines[sampleCount]);
 	pass.setBindGroup(0, renderer.sharedBindGroup0);
 	for (let i = 0; i < count; i++) {
 		const plane = planes[i];

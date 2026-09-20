@@ -1,5 +1,5 @@
 import { CHUNK_SIZE } from '../chunk';
-import { DARK_MARBLE, MARBLE } from '../block';
+import { DARK_MARBLE } from '../block';
 
 const LEVELS = [3, 9, 27, 81] as const;
 const GRID_SPACING = 48;

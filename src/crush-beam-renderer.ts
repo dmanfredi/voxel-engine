@@ -4,17 +4,10 @@
  * per-beam uniforms, premultiplied-alpha blend, procedural geometry (a box in
  * the shader — no vertex buffer).
  *
- * Two deliberate depth choices, both serving legibility over realism:
- * - `depthCompare: 'always'` so the column reads *through* the very blocks
- *   it's about to carve — seeing the marked lane is the whole point.
- * - Drawn after the skybox (see main.ts) so it composites over terrain and
- *   sky alike. No depth write, so it never occludes anything.
- *
- * The X-ray look means a wall between camera and beam won't hide it — standard
- * for an AoE telegraph. Switch `depthCompare` to `'less'` if a world-occluded
- * beam reads better in practice.
+ * Drawn after the skybox with terrain occlusion and no depth writes.
  */
 
+import { msaaVariants } from './render-config';
 import CrushBeamShader from './shader/crush-beam';
 
 // a: vec4 (centerX, centerZ, halfWidth, topY) + b: vec4 (bottomY, …) + color: vec4
@@ -30,7 +23,7 @@ interface BeamSlot {
 }
 
 export interface CrushBeamRenderer {
-	pipeline: GPURenderPipeline;
+	pipelines: Record<number, GPURenderPipeline>;
 	/** Shared with the main voxel pipeline — VP matrix lives in binding 0. */
 	sharedBindGroup0: GPUBindGroup;
 	slots: BeamSlot[];
@@ -49,7 +42,7 @@ export interface CrushBeam {
 
 export function initCrushBeamRenderer(
 	device: GPUDevice,
-	presentationFormat: GPUTextureFormat,
+	targetFormat: GPUTextureFormat,
 	mainGroup0BGL: GPUBindGroupLayout,
 	sharedBindGroup0: GPUBindGroup,
 ): CrushBeamRenderer {
@@ -74,39 +67,41 @@ export function initCrushBeamRenderer(
 		bindGroupLayouts: [mainGroup0BGL, group1Layout],
 	});
 
-	const pipeline = device.createRenderPipeline({
-		label: 'crush beam pipeline',
-		layout: pipelineLayout,
-		vertex: { module, entryPoint: 'vs' },
-		fragment: {
-			module,
-			entryPoint: 'fs',
-			targets: [
-				{
-					format: presentationFormat,
-					blend: {
-						color: {
-							srcFactor: 'one',
-							dstFactor: 'one-minus-src-alpha',
-						},
-						alpha: {
-							srcFactor: 'one',
-							dstFactor: 'one-minus-src-alpha',
+	const pipelines = msaaVariants((sampleCount) =>
+		device.createRenderPipeline({
+			label: 'crush beam pipeline',
+			layout: pipelineLayout,
+			vertex: { module, entryPoint: 'vs' },
+			fragment: {
+				module,
+				entryPoint: 'fs',
+				targets: [
+					{
+						format: targetFormat,
+						blend: {
+							color: {
+								srcFactor: 'one',
+								dstFactor: 'one-minus-src-alpha',
+							},
+							alpha: {
+								srcFactor: 'one',
+								dstFactor: 'one-minus-src-alpha',
+							},
 						},
 					},
-				},
-			],
-		},
-		// No culling — keeps the procedural box robust regardless of winding;
-		// the translucent double-blend reads fine as a glow.
-		primitive: { topology: 'triangle-list', cullMode: 'none' },
-		depthStencil: {
-			depthWriteEnabled: false,
-			depthCompare: 'less',
-			format: 'depth24plus',
-		},
-	});
-
+				],
+			},
+			// No culling — keeps the procedural box robust regardless of winding;
+			// the translucent double-blend reads fine as a glow.
+			primitive: { topology: 'triangle-list', cullMode: 'none' },
+			depthStencil: {
+				depthWriteEnabled: false,
+				depthCompare: 'less',
+				format: 'depth24plus',
+			},
+			multisample: { count: sampleCount },
+		}),
+	);
 	const slots: BeamSlot[] = [];
 	for (let i = 0; i < MAX_CRUSH_BEAMS; i++) {
 		const buffer = device.createBuffer({
@@ -126,7 +121,7 @@ export function initCrushBeamRenderer(
 		});
 	}
 
-	return { pipeline, sharedBindGroup0, slots };
+	return { pipelines, sharedBindGroup0, slots };
 }
 
 export function drawCrushBeams(
@@ -134,11 +129,12 @@ export function drawCrushBeams(
 	device: GPUDevice,
 	renderer: CrushBeamRenderer,
 	beams: readonly CrushBeam[],
+	sampleCount: number,
 ): void {
 	const count = Math.min(beams.length, renderer.slots.length);
 	if (count === 0) return;
 
-	pass.setPipeline(renderer.pipeline);
+	pass.setPipeline(renderer.pipelines[sampleCount]);
 	pass.setBindGroup(0, renderer.sharedBindGroup0);
 	for (let i = 0; i < count; i++) {
 		const beam = beams[i];

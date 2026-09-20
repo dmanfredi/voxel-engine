@@ -1,3 +1,9 @@
+import {
+	SHARED_UNIFORMS_WGSL,
+	SRGB_TO_LINEAR_WGSL,
+	TONEMAP_WGSL,
+} from './shared';
+
 // Crush telegraph beam — the translucent red column marking the lane a Crush
 // cube is about to carve. Geometry is procedural (a box from `vertex_index`,
 // no vertex buffer): the locked column's footprint and Y-span arrive as a
@@ -6,14 +12,9 @@
 // one / one-minus-src-alpha blend, same as the void floor pass.
 
 const CrushBeamShader = /*wgsl*/ `
-	struct Uniforms {
-		matrix: mat4x4f,
-		eyePosition: vec3f,
-		shininess: f32,
-		specularStrength: f32,
-		fogStart: f32,
-		fogEnd: f32,
-	}
+	${SHARED_UNIFORMS_WGSL}
+	${SRGB_TO_LINEAR_WGSL}
+	${TONEMAP_WGSL}
 
 	struct Beam {
 		a: vec4f,     // centerX, centerZ, halfWidth, topY
@@ -66,7 +67,9 @@ const CrushBeamShader = /*wgsl*/ `
 
 	@fragment fn fs(inp: VSOutput) -> @location(0) vec4f {
 		let a = inp.color.a;
-		return vec4f(inp.color.rgb * a, a);
+		let mapped = applyTonemap(srgbToLinear(inp.color.rgb), uni.exposure, uni.tonemapMode);
+		// Tonemap straight RGB before premultiplying; alpha remains coverage.
+		return vec4f(mapped * a, a);
 	}
 `;
 

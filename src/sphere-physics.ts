@@ -98,6 +98,22 @@ export function entityPhysicsTick(
 
 	const ww = world.widthChunks * CHUNK_SIZE * world.blockSize;
 
+	// Welded: part of the build now. No gravity, no integration, and above all
+	// no depenetration — resolving overlap would eject it from the very blocks
+	// holding it. Only the player contact test runs, which is what arms the
+	// fuse when someone walks into one.
+	if (entity.trapped) {
+		entity.touchedPlayer = false;
+		samplePlayerContact(
+			entity,
+			playerPos,
+			playerHalfWidth,
+			playerHeight,
+			ww,
+		);
+		return;
+	}
+
 	// Drop-zone (overhead + within the cylinder). Computed up-front because both
 	// the gravity gate and the snap-back gate below key off it. Position here is
 	// last-frame-resolved (pre-integration) — fine for the cylinder test, a
@@ -225,7 +241,16 @@ function resolveSphereVsVoxels(entity: Entity, world: World): void {
 	}
 }
 
-function resolveSphereVsPlayer(
+// Wrapped player AABB written by samplePlayerContact: min/max per axis.
+// Reused across entities within a tick — physics is single-threaded.
+const playerBox = new Float64Array(6);
+
+/**
+ * Fill `playerBox` with the player AABB shifted to the copy nearest `entity`,
+ * and raise `touchedPlayer` on real overlap. Split out of resolution so a
+ * welded sphere can arm the fuse without being shoved out of its socket.
+ */
+function samplePlayerContact(
 	entity: Entity,
 	playerPos: Float32Array,
 	playerHalfWidth: number,
@@ -246,34 +271,43 @@ function resolveSphereVsPlayer(
 	if (dzRaw > hw) pz += ww;
 	else if (dzRaw < -hw) pz -= ww;
 
-	const minX = px - playerHalfWidth;
-	const maxX = px + playerHalfWidth;
-	const minY = py - playerHeight;
-	const maxY = py;
-	const minZ = pz - playerHalfWidth;
-	const maxZ = pz + playerHalfWidth;
+	playerBox[0] = px - playerHalfWidth;
+	playerBox[1] = px + playerHalfWidth;
+	playerBox[2] = py - playerHeight;
+	playerBox[3] = py;
+	playerBox[4] = pz - playerHalfWidth;
+	playerBox[5] = pz + playerHalfWidth;
 
-	// Contact flag for the self-destruct fuse — sampled before resolution
-	// depenetrates the sphere back to the surface. Real overlap only (true
-	// radius, not the shell), so it means "actually reached the player."
-	const cpX = Math.max(minX, Math.min(entity.x, maxX));
-	const cpY = Math.max(minY, Math.min(entity.y, maxY));
-	const cpZ = Math.max(minZ, Math.min(entity.z, maxZ));
+	// Real overlap only (true radius, not the shell), sampled before any
+	// resolution pushes the sphere back to the surface — so it means
+	// "actually reached the player".
+	const cpX = Math.max(playerBox[0], Math.min(entity.x, playerBox[1]));
+	const cpY = Math.max(playerBox[2], Math.min(entity.y, playerBox[3]));
+	const cpZ = Math.max(playerBox[4], Math.min(entity.z, playerBox[5]));
 	const ddx = entity.x - cpX;
 	const ddy = entity.y - cpY;
 	const ddz = entity.z - cpZ;
 	if (ddx * ddx + ddy * ddy + ddz * ddz < entity.scale * entity.scale) {
 		entity.touchedPlayer = true;
 	}
+}
 
+function resolveSphereVsPlayer(
+	entity: Entity,
+	playerPos: Float32Array,
+	playerHalfWidth: number,
+	playerHeight: number,
+	ww: number,
+): void {
+	samplePlayerContact(entity, playerPos, playerHalfWidth, playerHeight, ww);
 	resolveSphereVsAABB(
 		entity,
-		minX,
-		maxX,
-		minY,
-		maxY,
-		minZ,
-		maxZ,
+		playerBox[0],
+		playerBox[1],
+		playerBox[2],
+		playerBox[3],
+		playerBox[4],
+		playerBox[5],
 		entity.restitution,
 		PLAYER_RESTITUTION,
 	);

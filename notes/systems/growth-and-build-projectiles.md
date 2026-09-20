@@ -116,9 +116,28 @@ the blast bubble outranks the no-path timer in the despawn condition order, so
 a sphere welded close to the player arms on proximity almost immediately.
 Trapping is a ranged play; it is not a panic button at arm's length.
 
-**A welded sphere is not terrain.** It runs no collision of any kind, so the
-player passes through it. That is intended — it is a static threat mid-countdown,
-not scenery, and walking into one is supposed to be a mistake rather than a wall.
+**Welding affects movement and nothing else.** A welded sphere is not a
+different kind of object; it is the same enemy with its movement removed. It
+still stops projectiles, still collides with other spheres, still refuses
+placement through `tryPlaceBlock`, and still registers player contact — which
+cuts its fuse, so walking into one detonates it. Concretely `trapped` means four
+things, all about motion: pursuit is skipped (leaving `hasPath` false, which is
+what arms the countdown), velocity is pinned to zero, voxel resolution is
+skipped, and mass becomes infinite.
+
+That third one is the only non-obvious member. Zero velocity is not enough,
+because voxel resolution resolves *overlap* rather than motion — left on, it
+would eject a welded sphere from the very blocks holding it. The fourth exists
+so pair collision pushes the other sphere instead: the resolver is inverse-mass
+throughout, so infinite mass falls out without touching it. Two welded spheres
+in contact would sum to zero inverse mass, so the resolver bails on that case.
+
+The player is the one place this is still incomplete. Sphere-vs-player
+depenetration moves the *sphere*, never the player, so a welded sphere registers
+contact but does not physically block you. Making spheres solid to the player
+needs a player-vs-sphere pass mirroring the cube one, and it is really a
+question about every sphere rather than welded ones — welding only made the gap
+visible. Deferred.
 
 ## Deferred
 

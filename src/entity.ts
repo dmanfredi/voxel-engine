@@ -298,12 +298,12 @@ export interface Entity {
 	// Reset to false at the top of the per-entity tick; the AI raises it.
 	hasPath: boolean;
 	// Sphere-only: welded in place by a build growth that laid a block inside
-	// it. Skips AI and physics, so `hasPath` never rises and the despawn pass
-	// runs it to detonation — the countdown needs no code of its own.
+	// it. Affects movement and nothing else — it skips pursuit, so `hasPath`
+	// never rises and the despawn pass runs it to its ordinary detonation.
 	trapped: boolean;
-	// Seconds since the weld, driving the one-shot blue flash and nothing
-	// else. Stops ticking once the flash is spent.
-	trapPulse: number;
+	// Age at the weld. The one-shot blue flash reads `age - trappedAt`, so it
+	// needs no clock of its own. Meaningless unless `trapped`.
+	trappedAt: number;
 	// Non-null while a sphere runs its self-destruct sequence (see DeathState).
 	// Drives the red death overlay and suppresses re-despawn while it plays.
 	death: DeathState | null;
@@ -690,7 +690,7 @@ export class EntityManager {
 			noPathTimer: 0,
 			hasPath: false,
 			trapped: false,
-			trapPulse: 0,
+			trappedAt: 0,
 			death: null,
 			crush: null,
 		});
@@ -781,21 +781,22 @@ export class EntityManager {
 			// time toward despawn.
 			entity.hasPath = false;
 			if (entity.shape === Shape.Sphere) {
-				// Welded: no AI, no physics. Leaving `hasPath` false is what
-				// arms the countdown — and the blast bubble still arms it
-				// early if the player wanders close.
-				if (entity.trapped) continue;
-				const sphereMat = getSphereMaterial(entity.material);
-				entityAITick(
-					entity,
-					playerPos,
-					sphereMat.baseSpeed,
-					entity.mass,
-					ww,
-					blockSize,
-					this.flowField,
-					dt,
-				);
+				// Welded spheres skip pursuit only — leaving `hasPath` false
+				// is what arms the countdown. Physics still runs; it freezes
+				// them itself, and still reports player contact.
+				if (!entity.trapped) {
+					const sphereMat = getSphereMaterial(entity.material);
+					entityAITick(
+						entity,
+						playerPos,
+						sphereMat.baseSpeed,
+						entity.mass,
+						ww,
+						blockSize,
+						this.flowField,
+						dt,
+					);
+				}
 				entityPhysicsTick(
 					entity,
 					this.world,
@@ -853,9 +854,6 @@ export class EntityManager {
 			const a = this.entities[i];
 			for (let j = i + 1; j < this.entities.length; j++) {
 				const b = this.entities[j];
-				// A welded sphere runs no physics at all, so it neither gets
-				// shoved out of its socket nor shoves anything else.
-				if (a.trapped || b.trapped) continue;
 				if (a.shape === Shape.Sphere && b.shape === Shape.Sphere) {
 					resolveSpherePair(a, b, ww);
 				} else if (a.shape === Shape.Sphere && b.shape === Shape.Cube) {
@@ -896,10 +894,6 @@ export class EntityManager {
 			const entity = this.entities[i];
 			entity.age += dt;
 			entity.noPathTimer = entity.hasPath ? 0 : entity.noPathTimer + dt;
-			// Ticked here rather than in Pass 1, which welded spheres skip.
-			if (entity.trapped && entity.trapPulse < TRAPPED_PULSE_SECONDS) {
-				entity.trapPulse += dt;
-			}
 
 			// Already self-destructing (spheres only): advance the clock and
 			// detonate + remove on completion. AI/physics keep running in their
@@ -1098,7 +1092,7 @@ export class EntityManager {
 					const by = dMinBY - iy;
 					const bz = dMinBZ + iz;
 					if (this.world.isSolid(bx, by, bz)) continue;
-					if (this.blockIntersectsEntity(bx, by, bz)) {
+					if (this.blockIntersectsSphere(bx, by, bz)) {
 						console.warn(
 							`cube tip blocked: entity in scaffold cell (${String(bx)}, ${String(by)}, ${String(bz)})`,
 						);
@@ -1214,18 +1208,18 @@ export class EntityManager {
 	}
 
 	/**
-	 * Returns true if the block at `(bx, by, bz)` would overlap any entity.
+	 * Whether a block at `(bx, by, bz)` would overlap a sphere. Cubes are not
+	 * tested — nothing yet needs them to obstruct.
 	 */
-	blockIntersectsEntity(bx: number, by: number, bz: number): boolean {
-		return this.untrappedSphereAtBlock(bx, by, bz) !== null;
+	blockIntersectsSphere(bx: number, by: number, bz: number): boolean {
+		return this.sphereAtBlock(bx, by, bz) !== null;
 	}
 
 	/**
 	 * The sphere a block at `(bx, by, bz)` would overlap, or null — welders need
-	 * which sphere, not just whether. Trapped ones read as absent, so a growth
-	 * builds through what it caught. Wrap-aware: tests the nearest copy.
+	 * which sphere, not just whether. Wrap-aware: tests the nearest copy.
 	 */
-	untrappedSphereAtBlock(bx: number, by: number, bz: number): Entity | null {
+	sphereAtBlock(bx: number, by: number, bz: number): Entity | null {
 		const blockSize = this.world.blockSize;
 		const ww = this.world.widthChunks * CHUNK_SIZE * blockSize;
 		const hw = ww / 2;
@@ -1237,7 +1231,7 @@ export class EntityManager {
 		const halfBlock = blockSize / 2;
 
 		for (const entity of this.entities) {
-			if (entity.shape !== Shape.Sphere || entity.trapped) continue;
+			if (entity.shape !== Shape.Sphere) continue;
 
 			// Shift the block to the wrapped copy closest to this entity
 			let boxMinX = rawMinX;
@@ -1265,20 +1259,21 @@ export class EntityManager {
 	}
 
 	/**
-	 * Weld a sphere into the build: stops moving, stops pursuing, stops
-	 * obstructing placement. Nothing schedules its end — dropping out of the AI
-	 * pass leaves `hasPath` false and the despawn pass does the rest.
+	 * Weld a sphere into the build: it stops pursuing and never moves again,
+	 * but stays as solid and as dangerous as any other. Nothing schedules its
+	 * end — `hasPath` stays false and the despawn pass does the rest.
 	 */
 	trapSphere(entity: Entity): void {
+		// A second growth through the same sphere must not restart the flash.
+		if (entity.trapped) return;
 		entity.trapped = true;
-		entity.trapPulse = 0;
+		entity.trappedAt = entity.age;
 		entity.vx = 0;
 		entity.vy = 0;
 		entity.vz = 0;
 		entity.attached = false;
-		// Physics stops refreshing this and the despawn pass reads it to cut
-		// the fuse short; clearing it means a weld gets the full telegraph.
-		entity.touchedPlayer = false;
+		// Immovable in pair collision: others bounce off, it doesn't budge.
+		entity.mass = Infinity;
 	}
 
 	despawn(id: number): void {
@@ -1624,7 +1619,7 @@ export class EntityManager {
 			effectR = TRAPPED_TINT_R;
 			effectG = TRAPPED_TINT_G;
 			effectB = TRAPPED_TINT_B;
-			effectStrength = trappedPulseTint(entity.trapPulse);
+			effectStrength = trappedPulseTint(entity.age - entity.trappedAt);
 		} else if (entity.traits.includes(Trait.Breacher)) {
 			effectR = BREACHER_TINT_R;
 			effectG = BREACHER_TINT_G;

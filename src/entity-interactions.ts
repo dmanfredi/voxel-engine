@@ -78,7 +78,10 @@ export function resolveSpherePair(a: Entity, b: Entity, ww: number): void {
 	}
 
 	// Mass-weighted depenetration via inverse-mass form: aPush:bPush = mB:mA.
+	// Two immovable spheres (both welded) sum to zero inverse mass and have
+	// nothing to resolve — without the bail, every term below is 0/0.
 	const invMassSum = 1 / a.mass + 1 / b.mass;
+	if (invMassSum === 0) return;
 	const aPush = (penetration * (1 / a.mass)) / invMassSum;
 	const bPush = (penetration * (1 / b.mass)) / invMassSum;
 	a.x += nx * aPush;

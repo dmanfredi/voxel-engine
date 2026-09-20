@@ -14,7 +14,7 @@ import { AIR, type BlockId } from './block';
 
 /**
  * Attempts to place a block. Returns true if the block was placed, false if
- * a rule blocked it (currently: entity overlap). The caller decides what to
+ * a rule blocked it (currently: sphere overlap). The caller decides what to
  * do on failure (skip BP cost, play a sound, etc.).
  */
 export function tryPlaceBlock(
@@ -25,36 +25,18 @@ export function tryPlaceBlock(
 	bz: number,
 	blockId: BlockId,
 ): boolean {
-	if (entityManager.blockIntersectsEntity(bx, by, bz)) return false;
+	if (entityManager.blockIntersectsSphere(bx, by, bz)) return false;
 	const ok = world.setBlock(bx, by, bz, blockId);
 	if (ok) entityManager.invalidateFlowField();
 	return ok;
 }
 
 /**
- * Non-mutating placement test: true when a block would genuinely land here.
+ * Non-mutating emptiness test: true when nothing already occupies the cell.
  *
- * Stricter than `tryPlaceBlock`, which overwrites whatever already occupies
- * the cell. A batched placer needs to know a cell is actually free *before*
- * charging for it, and needs the rules to stay in this file rather than
- * being re-derived at the call site.
- */
-export function canPlaceBlock(
-	world: World,
-	entityManager: EntityManager,
-	bx: number,
-	by: number,
-	bz: number,
-): boolean {
-	if (world.getBlock(bx, by, bz) !== AIR) return false;
-	if (entityManager.blockIntersectsEntity(bx, by, bz)) return false;
-	return true;
-}
-
-/**
- * World-geometry half of `canPlaceBlock`, entity rule omitted — for placers
- * that answer entity overlap themselves. A growth welds what it hits and builds
- * through it, the opposite of what the entity rule would decide.
+ * Stricter than `tryPlaceBlock`, which overwrites. A batched placer needs to
+ * know a cell is free *before* charging for it, and answers entity overlap
+ * itself — a growth welds what it hits and builds through it.
  */
 export function cellIsFree(
 	world: World,

@@ -208,11 +208,7 @@ export class GrowthManager {
 				// An enemy in the way gets welded rather than dodged: the block
 				// lands inside it, it stops obstructing, and the rest of the
 				// plan encloses it. Any contact is enough, deliberately.
-				const caught = this.entityManager.untrappedSphereAtBlock(
-					bx,
-					by,
-					bz,
-				);
+				const caught = this.entityManager.sphereAtBlock(bx, by, bz);
 				if (caught !== null) this.entityManager.trapSphere(caught);
 
 				// Direct rather than via tryPlaceBlock: the rules were just

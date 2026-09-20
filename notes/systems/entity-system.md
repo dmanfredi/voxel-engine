@@ -185,7 +185,7 @@ AI runs before physics within the same entity so velocity changes are integrated
 
 ### Block placement guard
 
-`blockIntersectsEntity(bx, by, bz): boolean` — used by `tryPlaceBlock` (in `placement.ts`) to reject placements that would crush an entity. Wrap-aware: before the sphere-vs-AABB closest-point test, shift the block to the wrapped copy nearest the entity so border placements work correctly.
+`blockIntersectsSphere(bx, by, bz): boolean` (and `sphereAtBlock`, which returns the sphere itself) — used by `tryPlaceBlock` (in `placement.ts`) to reject placements that would crush a sphere, and by the growth manager to find what a cell just welded. Cubes are not tested. Wrap-aware: before the sphere-vs-AABB closest-point test, shift the block to the wrapped copy nearest the entity so border placements work correctly.
 
 ### What EntityManager doesn't own
 

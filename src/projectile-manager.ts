@@ -277,13 +277,13 @@ export class ProjectileManager {
 						const bx = this.cellScratch[3 * c];
 						const by = this.cellScratch[3 * c + 1];
 						const bz = this.cellScratch[3 * c + 2];
-						// An entity stops a bolt the way terrain does. Solidity
+						// A sphere stops a bolt the way terrain does. Solidity
 						// is tested first so the entity query only runs on cells
 						// terrain has not already claimed.
 						const solid = this.world.isSolid(bx, by, bz);
 						if (
 							!solid &&
-							!this.entityManager.blockIntersectsEntity(
+							!this.entityManager.blockIntersectsSphere(
 								bx,
 								by,
 								bz,
@@ -332,7 +332,7 @@ export class ProjectileManager {
 						// ends the flight — a mine bolt carries no answer for
 						// something it cannot consume.
 						if (
-							this.entityManager.blockIntersectsEntity(bx, by, bz)
+							this.entityManager.blockIntersectsSphere(bx, by, bz)
 						) {
 							stoppedByEntity = true;
 						}

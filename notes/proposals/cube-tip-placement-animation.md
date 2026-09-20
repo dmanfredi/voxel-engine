@@ -56,7 +56,7 @@ Lives on the `Entity` (similar to how `tip: TipState | null` lives on cubes). Sl
 ### Slab tick in `EntityManager.update`
 
 **Pass 1 branch** (or new dedicated pass): for `Shape.Slab` entities, advance `progress += dt / duration`. Lerp `entity.{x,y,z}` between `sourcePos` and `destPos`. When `progress >= 1`:
-1. Re-check `blockIntersectsEntity` for each scaffold cell (entities may have moved into the volume during fall).
+1. Re-check `blockIntersectsSphere` for each scaffold cell (entities may have moved into the volume during fall).
 2. For each cell: `world.setBlock(cell, blockId)`. Apply chosen entity-intrusion strategy (see Edge Cases).
 3. Call `onRegionChanged(bbox)`.
 4. Despawn the slab.

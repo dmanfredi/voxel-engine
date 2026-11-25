@@ -30,6 +30,8 @@ The application runs a multi-chunk render loop with four ordered passes (same `G
 3. **Entity pass** — non-voxel objects (enemies). Own pipeline, reuses main bind group 0 (shared VP + textures)
 4. **Skybox pass** — cubemap rendered at depth=1.0 with `less-equal` test
 
+After that pass ends, the **crush telegraph** (`crush-beam-renderer.ts`) runs as its own copy + pass when any beam is live: it copies the finished canvas and redraws it through a full-screen heat-shimmer composite that reads scene depth. That is why the canvas is configured with `COPY_SRC` and the depth texture with `TEXTURE_BINDING`.
+
 The game loop uses `requestAnimationFrame` for continuous ticking (physics + AI + rendering). Rendering also triggers on resize.
 
 ### Chunk & Mesh Generation

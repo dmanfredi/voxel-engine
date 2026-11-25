@@ -86,6 +86,10 @@ let cameraPitch = 0;
 let currentHit: RaycastHit | null = null;
 const MAX_REACH = 100; // 10 blocks
 const DEBUG_SPAWN_REACH = 2000; // raycast reach for the debug enemy spawner
+// Debug "Test crush" drop point, in blocks: the cube's center ahead of the
+// player along the view, and its underside above the player's feet.
+const TEST_CRUSH_AHEAD_BLOCKS = 5;
+const TEST_CRUSH_UP_BLOCKS = 30;
 // Distance under which LMB fires parallel to cameraFront instead of
 // aiming at the crosshair-hit point. See fireLMB for the rationale.
 const PARALLEL_FIRE_RANGE = 50;
@@ -133,6 +137,8 @@ async function main(): Promise<void> {
 		device,
 		format: presentationFormat,
 		alphaMode: 'premultiplied',
+		// COPY_SRC: the crush beam pass refracts a copy of the finished frame.
+		usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
 	});
 
 	const module = device.createShaderModule({
@@ -557,14 +563,9 @@ async function main(): Promise<void> {
 		bindGroup,
 	);
 
-	// Crush telegraph beam renderer — translucent red column, drawn after the
-	// skybox so it composites over everything. Shares group-0 binding-0.
-	const crushBeamRenderer = initCrushBeamRenderer(
-		device,
-		presentationFormat,
-		mainGroup0BGL,
-		bindGroup,
-	);
+	// Crush telegraph renderer — heat-shimmer column composited after the
+	// main pass from a copy of the finished frame.
+	const crushBeamRenderer = initCrushBeamRenderer(device, presentationFormat);
 
 	// Enemy spawning — enemies are born from terrain near the player. The spawn
 	// table + tuning live in spawner.ts; this just drives it each tick.
@@ -586,7 +587,10 @@ async function main(): Promise<void> {
 			depthTexture = device.createTexture({
 				size: [width, height],
 				format: 'depth24plus',
-				usage: GPUTextureUsage.RENDER_ATTACHMENT,
+				// TEXTURE_BINDING: the crush beam pass reads scene depth.
+				usage:
+					GPUTextureUsage.RENDER_ATTACHMENT |
+					GPUTextureUsage.TEXTURE_BINDING,
 			});
 		}
 	}
@@ -1286,6 +1290,28 @@ async function main(): Promise<void> {
 				z,
 			});
 		},
+		onTestCrush: (material, size) => {
+			// Horizontal view direction; straight up/down falls back to -Z.
+			const flat = Math.hypot(cameraFront[0], cameraFront[2]);
+			const dx = flat > 1e-6 ? cameraFront[0] / flat : 0;
+			const dz = flat > 1e-6 ? cameraFront[2] / flat : -1;
+			const ahead = TEST_CRUSH_AHEAD_BLOCKS * BLOCK_SIZE;
+			const feetY = cameraPos[1] - playerHeight;
+			// Snap to the block grid so the locked column lines up with the
+			// cube's footprint and underside, as it does for a perched cube.
+			const snap = (v: number) =>
+				Math.round((v - size) / BLOCK_SIZE) * BLOCK_SIZE + size;
+			const id = entityManager.spawn({
+				shape: Shape.Cube,
+				material,
+				role: Role.Crush,
+				size,
+				x: snap(cameraPos[0] + dx * ahead),
+				y: snap(feetY + TEST_CRUSH_UP_BLOCKS * BLOCK_SIZE + size),
+				z: snap(cameraPos[2] + dz * ahead),
+			});
+			entityManager.debugBeginCrush(id);
+		},
 	});
 	function render(): void {
 		stats.begin();
@@ -1432,16 +1458,20 @@ async function main(): Promise<void> {
 			],
 		);
 
-		// Crush telegraph beams last — translucent red columns drawn over
-		// everything, so the marked lane is unmissable.
+		pass.end();
+
+		// Crush telegraph beams — their own copy + pass, since the shimmer
+		// refracts the finished frame (terrain, sky, void planes and all).
 		drawCrushBeams(
-			pass,
+			encoder,
 			device,
 			crushBeamRenderer,
+			canvasTexture,
+			depthTexture,
+			viewProjectionMatrix,
+			eyePos,
 			entityManager.collectCrushBeams(),
 		);
-
-		pass.end();
 
 		const commandBuffer = encoder.finish();
 		device.queue.submit([commandBuffer]);

@@ -1,39 +1,37 @@
 /**
- * Crush beam render pipeline — the translucent red column that telegraphs a
- * Crush cube's incoming carve. Mirrors the void floor renderer: pooled
- * per-beam uniforms, premultiplied-alpha blend, procedural geometry (a box in
- * the shader — no vertex buffer).
+ * Crush beam renderer — the heat-shimmer column that telegraphs a Crush cube's
+ * incoming carve (shader in `shader/crush-beam.ts`).
  *
- * Two deliberate depth choices, both serving legibility over realism:
- * - `depthCompare: 'always'` so the column reads *through* the very blocks
- *   it's about to carve — seeing the marked lane is the whole point.
- * - Drawn after the skybox (see main.ts) so it composites over terrain and
- *   sky alike. No depth write, so it never occludes anything.
- *
- * The X-ray look means a wall between camera and beam won't hide it — standard
- * for an AoE telegraph. Switch `depthCompare` to `'less'` if a world-occluded
- * beam reads better in practice.
+ * Refraction needs the finished frame as a texture, so this runs after the
+ * main pass ends: copy the canvas, then a second pass draws one full-screen
+ * triangle that re-samples the copy with distorted UVs wherever a view ray
+ * crosses a beam column. Scene depth clips each column per pixel, so terrain
+ * in front of the lane occludes it while the visible part still shimmers.
+ * When no beam is live the copy and the pass are skipped entirely.
  */
 
-import CrushBeamShader from './shader/crush-beam';
+import { mat4, type Mat4, type Vec3 } from 'wgpu-matrix';
+import CrushBeamShader, { MAX_CRUSH_BEAMS } from './shader/crush-beam';
 
-// a: vec4 (centerX, centerZ, halfWidth, topY) + b: vec4 (bottomY, …) + color: vec4
-const CRUSH_BEAM_UNIFORM_SIZE = 48;
-// Simultaneous telegraph columns drawn per frame. Extra beams simply skip
-// their visual (rare — few cubes telegraph at once).
-const MAX_CRUSH_BEAMS = 8;
-
-interface BeamSlot {
-	buffer: GPUBuffer;
-	bindGroup: GPUBindGroup;
-	f32: Float32Array<ArrayBuffer>;
-}
+// invViewProj (16) + eye (3) + beamCount (1) + beams (12 each). Matches `Frame`.
+const FRAME_HEADER_FLOATS = 20;
+const BEAM_FLOATS = 12;
+const FRAME_UNIFORM_SIZE =
+	(FRAME_HEADER_FLOATS + BEAM_FLOATS * MAX_CRUSH_BEAMS) * 4;
 
 export interface CrushBeamRenderer {
 	pipeline: GPURenderPipeline;
-	/** Shared with the main voxel pipeline — VP matrix lives in binding 0. */
-	sharedBindGroup0: GPUBindGroup;
-	slots: BeamSlot[];
+	bindGroupLayout: GPUBindGroupLayout;
+	uniformBuffer: GPUBuffer;
+	f32: Float32Array<ArrayBuffer>;
+	u32: Uint32Array<ArrayBuffer>;
+	invViewProj: Mat4;
+	sampler: GPUSampler;
+	/** Copy of the finished frame the shimmer samples. Resized lazily. */
+	sceneCopy: GPUTexture | null;
+	/** Rebuilt whenever the scene copy or depth texture is replaced. */
+	bindGroup: GPUBindGroup | null;
+	boundDepth: GPUTexture | null;
 }
 
 /** One telegraph column to draw this frame, in world coords. */
@@ -43,118 +41,227 @@ export interface CrushBeam {
 	halfWidth: number;
 	topY: number;
 	bottomY: number;
-	/** Straight (non-premultiplied) RGBA in 0..1; alpha is the fill opacity. */
+	/** Peak refraction offset as a fraction of screen height. */
+	shimmer: number;
+	/** Seconds on the beam's own clock — drives the rising shimmer. */
+	time: number;
+	/** Straight (non-premultiplied) RGBA; alpha applies at a full-width crossing. */
 	color: readonly [number, number, number, number];
+	/** 0 paints `color` over the scene as a tint, 1 adds it as emitted light. */
+	additive: number;
+}
+
+// Cooling scale of hot metal, cold -> hot: dull red, orange, yellow, near-white.
+// Each stop is [heat, r, g, b].
+const HEAT_STOPS = [
+	[0.0, 0.45, 0.04, 0.02],
+	[0.35, 1.0, 0.25, 0.04],
+	[0.65, 1.0, 0.6, 0.15],
+	[1.0, 1.0, 0.95, 0.85],
+] as const;
+
+/** Glow color for a heat level in 0..1. */
+export function heatColor(heat: number): [number, number, number] {
+	const h = Math.min(1, Math.max(0, heat));
+	for (let i = 1; i < HEAT_STOPS.length; i++) {
+		const hi = HEAT_STOPS[i];
+		if (h <= hi[0]) {
+			const lo = HEAT_STOPS[i - 1];
+			const t = (h - lo[0]) / (hi[0] - lo[0]);
+			return [
+				lo[1] + (hi[1] - lo[1]) * t,
+				lo[2] + (hi[2] - lo[2]) * t,
+				lo[3] + (hi[3] - lo[3]) * t,
+			];
+		}
+	}
+	const top = HEAT_STOPS[HEAT_STOPS.length - 1];
+	return [top[1], top[2], top[3]];
 }
 
 export function initCrushBeamRenderer(
 	device: GPUDevice,
 	presentationFormat: GPUTextureFormat,
-	mainGroup0BGL: GPUBindGroupLayout,
-	sharedBindGroup0: GPUBindGroup,
 ): CrushBeamRenderer {
 	const module = device.createShaderModule({
 		label: 'crush beam shader',
 		code: CrushBeamShader,
 	});
 
-	const group1Layout = device.createBindGroupLayout({
-		label: 'crush beam group 1',
+	const bindGroupLayout = device.createBindGroupLayout({
+		label: 'crush beam group 0',
 		entries: [
 			{
 				binding: 0,
-				visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+				visibility: GPUShaderStage.FRAGMENT,
 				buffer: { type: 'uniform' },
+			},
+			{
+				binding: 1,
+				visibility: GPUShaderStage.FRAGMENT,
+				texture: { sampleType: 'float' },
+			},
+			{
+				binding: 2,
+				visibility: GPUShaderStage.FRAGMENT,
+				texture: { sampleType: 'depth' },
+			},
+			{
+				binding: 3,
+				visibility: GPUShaderStage.FRAGMENT,
+				sampler: { type: 'filtering' },
 			},
 		],
 	});
 
-	// Reuse mainGroup0BGL: the shader only reads binding 0 (the VP uniform).
-	const pipelineLayout = device.createPipelineLayout({
-		bindGroupLayouts: [mainGroup0BGL, group1Layout],
-	});
-
 	const pipeline = device.createRenderPipeline({
 		label: 'crush beam pipeline',
-		layout: pipelineLayout,
+		layout: device.createPipelineLayout({
+			bindGroupLayouts: [bindGroupLayout],
+		}),
 		vertex: { module, entryPoint: 'vs' },
+		// The shader composites the tint itself and discards untouched
+		// pixels, so it writes final color — no blend state.
 		fragment: {
 			module,
 			entryPoint: 'fs',
-			targets: [
-				{
-					format: presentationFormat,
-					blend: {
-						color: {
-							srcFactor: 'one',
-							dstFactor: 'one-minus-src-alpha',
-						},
-						alpha: {
-							srcFactor: 'one',
-							dstFactor: 'one-minus-src-alpha',
-						},
-					},
-				},
-			],
+			targets: [{ format: presentationFormat }],
 		},
-		// No culling — keeps the procedural box robust regardless of winding;
-		// the translucent double-blend reads fine as a glow.
-		primitive: { topology: 'triangle-list', cullMode: 'none' },
-		depthStencil: {
-			depthWriteEnabled: false,
-			depthCompare: 'less',
-			format: 'depth24plus',
-		},
+		primitive: { topology: 'triangle-list' },
 	});
 
-	const slots: BeamSlot[] = [];
-	for (let i = 0; i < MAX_CRUSH_BEAMS; i++) {
-		const buffer = device.createBuffer({
-			label: `crush beam ${String(i)} uniform`,
-			size: CRUSH_BEAM_UNIFORM_SIZE,
-			usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-		});
-		const bindGroup = device.createBindGroup({
-			label: `crush beam ${String(i)} bind group`,
-			layout: group1Layout,
-			entries: [{ binding: 0, resource: { buffer } }],
-		});
-		slots.push({
-			buffer,
-			bindGroup,
-			f32: new Float32Array(CRUSH_BEAM_UNIFORM_SIZE / 4),
-		});
-	}
+	const uniformBuffer = device.createBuffer({
+		label: 'crush beam frame uniform',
+		size: FRAME_UNIFORM_SIZE,
+		usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+	});
+	const backing = new ArrayBuffer(FRAME_UNIFORM_SIZE);
 
-	return { pipeline, sharedBindGroup0, slots };
+	// Clamp so distorted UVs near the screen edge smear the border rather
+	// than wrap to the opposite side.
+	const sampler = device.createSampler({
+		magFilter: 'linear',
+		minFilter: 'linear',
+		addressModeU: 'clamp-to-edge',
+		addressModeV: 'clamp-to-edge',
+	});
+
+	return {
+		pipeline,
+		bindGroupLayout,
+		uniformBuffer,
+		f32: new Float32Array(backing),
+		u32: new Uint32Array(backing),
+		invViewProj: mat4.create(),
+		sampler,
+		sceneCopy: null,
+		bindGroup: null,
+		boundDepth: null,
+	};
 }
 
+/**
+ * Composite this frame's beams over the finished frame. Call after the main
+ * pass has ended — it records its own copy + pass on `encoder`. Requires the
+ * canvas configured with COPY_SRC and the depth texture with TEXTURE_BINDING.
+ */
 export function drawCrushBeams(
-	pass: GPURenderPassEncoder,
+	encoder: GPUCommandEncoder,
 	device: GPUDevice,
 	renderer: CrushBeamRenderer,
+	canvasTexture: GPUTexture,
+	depthTexture: GPUTexture,
+	viewProjection: Mat4,
+	eye: Vec3,
 	beams: readonly CrushBeam[],
 ): void {
-	const count = Math.min(beams.length, renderer.slots.length);
+	const count = Math.min(beams.length, MAX_CRUSH_BEAMS);
 	if (count === 0) return;
 
-	pass.setPipeline(renderer.pipeline);
-	pass.setBindGroup(0, renderer.sharedBindGroup0);
+	const { width, height } = canvasTexture;
+	let sceneCopy = renderer.sceneCopy;
+	if (
+		!sceneCopy ||
+		sceneCopy.width !== width ||
+		sceneCopy.height !== height
+	) {
+		sceneCopy?.destroy();
+		sceneCopy = device.createTexture({
+			label: 'crush beam scene copy',
+			size: [width, height],
+			format: canvasTexture.format,
+			usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING,
+		});
+		renderer.sceneCopy = sceneCopy;
+		renderer.bindGroup = null;
+	}
+	if (!renderer.bindGroup || renderer.boundDepth !== depthTexture) {
+		renderer.bindGroup = device.createBindGroup({
+			label: 'crush beam bind group',
+			layout: renderer.bindGroupLayout,
+			entries: [
+				{ binding: 0, resource: { buffer: renderer.uniformBuffer } },
+				{ binding: 1, resource: sceneCopy.createView() },
+				{
+					binding: 2,
+					resource: depthTexture.createView({ aspect: 'depth-only' }),
+				},
+				{ binding: 3, resource: renderer.sampler },
+			],
+		});
+		renderer.boundDepth = depthTexture;
+	}
+
+	const { f32, u32 } = renderer;
+	mat4.inverse(viewProjection, renderer.invViewProj);
+	f32.set(renderer.invViewProj, 0);
+	f32[16] = eye[0];
+	f32[17] = eye[1];
+	f32[18] = eye[2];
+	u32[19] = count;
 	for (let i = 0; i < count; i++) {
 		const beam = beams[i];
-		const slot = renderer.slots[i];
-		if (!beam || !slot) continue;
-		slot.f32[0] = beam.centerX;
-		slot.f32[1] = beam.centerZ;
-		slot.f32[2] = beam.halfWidth;
-		slot.f32[3] = beam.topY;
-		slot.f32[4] = beam.bottomY;
-		slot.f32[8] = beam.color[0];
-		slot.f32[9] = beam.color[1];
-		slot.f32[10] = beam.color[2];
-		slot.f32[11] = beam.color[3];
-		device.queue.writeBuffer(slot.buffer, 0, slot.f32);
-		pass.setBindGroup(1, slot.bindGroup);
-		pass.draw(36);
+		if (!beam) continue;
+		const o = FRAME_HEADER_FLOATS + i * BEAM_FLOATS;
+		f32[o] = beam.centerX;
+		f32[o + 1] = beam.centerZ;
+		f32[o + 2] = beam.halfWidth;
+		f32[o + 3] = beam.topY;
+		f32[o + 4] = beam.bottomY;
+		f32[o + 5] = beam.shimmer;
+		f32[o + 6] = beam.time;
+		f32[o + 7] = beam.additive;
+		f32[o + 8] = beam.color[0];
+		f32[o + 9] = beam.color[1];
+		f32[o + 10] = beam.color[2];
+		f32[o + 11] = beam.color[3];
 	}
+	device.queue.writeBuffer(
+		renderer.uniformBuffer,
+		0,
+		f32,
+		0,
+		FRAME_HEADER_FLOATS + count * BEAM_FLOATS,
+	);
+
+	encoder.copyTextureToTexture(
+		{ texture: canvasTexture },
+		{ texture: sceneCopy },
+		[width, height],
+	);
+
+	const pass = encoder.beginRenderPass({
+		label: 'crush beam pass',
+		colorAttachments: [
+			{
+				view: canvasTexture.createView(),
+				loadOp: 'load',
+				storeOp: 'store',
+			},
+		],
+	});
+	pass.setPipeline(renderer.pipeline);
+	pass.setBindGroup(0, renderer.bindGroup);
+	pass.draw(3);
+	pass.end();
 }

@@ -20,7 +20,7 @@ import {
 	destroyEntityRenderData,
 } from './entity-renderer';
 import type { EntityRenderer, EntityRenderData } from './entity-renderer';
-import type { CrushBeam } from './crush-beam-renderer';
+import { heatColor, type CrushBeam } from './crush-beam-renderer';
 import { entityPhysicsTick } from './sphere-physics';
 import {
 	entityCubePhysicsTick,
@@ -498,10 +498,19 @@ const CRUSH_CARVE_DEPTH_BLOCKS = 96;
 const CRUSH_PLUMMET_SPEED = 600;
 // BP docked per block of cube width when the player is caught in the column.
 const CRUSH_BP_PER_BLOCK = 10;
-// Telegraph beam opacity ramps from MIN to MAX across the hold — the column
-// "charges up" so the carve reads as imminent.
+// Telegraph beam tint opacity and heat-shimmer strength (refraction offset,
+// fraction of screen height) both ramp from MIN to MAX across the hold — the
+// column "heats up" so the carve reads as imminent.
 const CRUSH_BEAM_ALPHA_MIN = 0.0;
-const CRUSH_BEAM_ALPHA_MAX = 0.4;
+const CRUSH_BEAM_ALPHA_MAX = 0.1;
+const CRUSH_BEAM_SHIMMER_MIN = 0.004;
+const CRUSH_BEAM_SHIMMER_MAX = 0.015;
+// The carve flashes the column white-hot, then it cools down the heat-color
+// scale to nothing over this long. Must finish before the plummet bottoms
+// out — the cube is reaped then, taking its beam with it.
+const CRUSH_FLASH_SECONDS = 0.4;
+// Peak brightness of the flash's added light at a full-width crossing.
+const CRUSH_FLASH_INTENSITY = 0.9;
 
 // Flow-field rebuild cadence. Movement and terrain edits only mark the shared
 // field dirty; while dirty, entities keep reading the last valid field until
@@ -1151,32 +1160,60 @@ export class EntityManager {
 	}
 
 	/**
-	 * Telegraph columns to render this frame — one per crushing cube still in
-	 * its telegraph phase. Geometry comes straight from the locked `CrushState`
-	 * column; alpha ramps with telegraph progress so the lane charges up. World
-	 * wrap is ignored (the column sits right over the player, never across the
-	 * seam — same pragmatism as the void floor).
+	 * Telegraph columns to render this frame — one per crushing cube in its
+	 * telegraph or the post-carve fade. Geometry comes straight from the locked
+	 * `CrushState` column. The red tint and shimmer ramp with telegraph
+	 * progress so the lane heats up; the carve flashes it white-hot and it
+	 * cools to nothing. World wrap is ignored (the
+	 * column sits right over the player, never across the seam — same
+	 * pragmatism as the void floor).
 	 */
 	collectCrushBeams(): CrushBeam[] {
 		const bs = this.world.blockSize;
 		const beams: CrushBeam[] = [];
 		for (const e of this.entities) {
 			const crush = e.crush;
-			if (crush === null || crush.phase !== 'telegraph') continue;
-			const progress = Math.min(
-				1,
-				crush.elapsed / CRUSH_TELEGRAPH_SECONDS,
-			);
-			const alpha =
-				CRUSH_BEAM_ALPHA_MIN +
-				(CRUSH_BEAM_ALPHA_MAX - CRUSH_BEAM_ALPHA_MIN) * progress;
+			if (crush === null) continue;
+			const telegraph = crush.phase === 'telegraph';
+			let color: CrushBeam['color'];
+			let shimmer: number;
+			if (telegraph) {
+				const progress = Math.min(
+					1,
+					crush.elapsed / CRUSH_TELEGRAPH_SECONDS,
+				);
+				const alpha =
+					CRUSH_BEAM_ALPHA_MIN +
+					(CRUSH_BEAM_ALPHA_MAX - CRUSH_BEAM_ALPHA_MIN) * progress;
+				color = [1.0, 0.12, 0.12, alpha];
+				shimmer =
+					CRUSH_BEAM_SHIMMER_MIN +
+					(CRUSH_BEAM_SHIMMER_MAX - CRUSH_BEAM_SHIMMER_MIN) *
+						progress;
+			} else {
+				const cooled = crush.elapsed / CRUSH_FLASH_SECONDS;
+				if (cooled >= 1) continue;
+				// Squared so the white-hot peak is brief and the red tail
+				// lingers. Brightness falls with heat too — hot things dim
+				// fast as they cool.
+				const heat = (1 - cooled) ** 2;
+				const [r, g, b] = heatColor(heat);
+				color = [r, g, b, CRUSH_FLASH_INTENSITY * heat];
+				shimmer = CRUSH_BEAM_SHIMMER_MAX * (1 - cooled);
+			}
 			beams.push({
 				centerX: (crush.bx0 + crush.n / 2) * bs,
 				centerZ: (crush.bz0 + crush.n / 2) * bs,
 				halfWidth: (crush.n * bs) / 2,
 				topY: (crush.byHigh + 1) * bs,
 				bottomY: crush.byLow * bs,
-				color: [1.0, 0.12, 0.12, alpha],
+				shimmer,
+				// The carve resets `elapsed`; offset so the noise doesn't jump.
+				time: telegraph
+					? crush.elapsed
+					: CRUSH_TELEGRAPH_SECONDS + crush.elapsed,
+				color,
+				additive: telegraph ? 0 : 1,
 			});
 		}
 		return beams;
@@ -1442,6 +1479,16 @@ export class EntityManager {
 			);
 			this.markFlowFieldDirty();
 		}
+	}
+
+	/**
+	 * Debug tuning aid: commit a cube to its crush payload immediately,
+	 * skipping the perch check. Game logic never calls this.
+	 */
+	debugBeginCrush(id: number): void {
+		const entity = this.entities.find((e) => e.id === id);
+		if (entity?.shape !== Shape.Cube || entity.crush !== null) return;
+		this.beginCrush(entity);
 	}
 
 	/**

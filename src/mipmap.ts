@@ -1,6 +1,8 @@
 // Mipmap generation for 2D and 2D-array textures.
 // Renders each mip level from the previous level with a linear-filtered blit.
 // The source texture must be created with GPUTextureUsage.RENDER_ATTACHMENT.
+// For -srgb textures the blit decodes on sample and re-encodes on write, so
+// averaging happens in linear light.
 
 export const numMipLevels = (...sizes: number[]): number => {
 	const maxSize = Math.max(...sizes);

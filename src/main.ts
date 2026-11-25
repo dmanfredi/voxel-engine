@@ -2,9 +2,15 @@ import { mat4, vec3 } from 'wgpu-matrix';
 import VoxelShader from './shader/voxel';
 import WireframeShader from './shader/wireframe';
 import { initSkybox, drawSkybox, type SkyboxResources } from './skybox';
+import {
+	CHUNK_OFFSET_UNIFORM_FLOATS,
+	computeLightViewProjection,
+	createShadowWrapSelector,
+	initTerrainShadows,
+} from './shadow';
 
 import { BuildDebug, refreshDebug, debuggerParams, stats } from './debug';
-import { greedyMesh } from './greedy-mesh';
+import { greedyMesh, VOXEL_VERTEX_FLOATS } from './greedy-mesh';
 import {
 	FREECAM,
 	physicsTick,
@@ -13,9 +19,15 @@ import {
 	MAX_AIR_JUMPS,
 } from './movement';
 import { World } from './world';
-import { CHUNK_SIZE, chunkKey } from './chunk';
+import { CHUNK_SIZE, WORLD_WIDTH_CHUNKS, chunkKey } from './chunk';
 import { STEP_HEIGHT_BLOCKS } from './collision';
 import { extractBlockProps } from './block';
+import {
+	RENDER_MODE,
+	MSAA_MODE,
+	TONEMAP_MODE,
+	msaaVariants,
+} from './render-config';
 import { raycast, type RaycastHit } from './raycast';
 import type { ProjectileProfile, VoxelCoord } from './projectile';
 import { GrowthManager } from './growth';
@@ -43,8 +55,8 @@ import {
 	VOID_MAX_GAP_BLOCKS,
 } from './void-floor';
 import { initVoidFloorRenderer, drawVoidFloor } from './void-floor-renderer';
-import marbleTextureUrl from '../assets/MarbleBase1024.png';
-import bricksTextureUrl from '../assets/Bricks060_1K-PNG_Color.png';
+import marbleTextureUrl from '../assets/Marble.png';
+import bricksTextureUrl from '../assets/Bricks.png';
 import darkMarbleTextureUrl from '../assets/DarkMarble.png';
 
 // TODO
@@ -62,19 +74,18 @@ if (!navigator.gpu) {
 }
 
 const BLOCK_SIZE = 10;
-const WORLD_WIDTH = 10; // horizontal chunk width (X and Z), wrapping
 const VERTICAL_RADIUS = 6; // chunks above/below player to keep loaded
 const SPAWN_CY = 4; // initial player chunk Y
 const AUTO_CLIMB_DURATION = 0.4;
 const STEP_SMOOTH_RATE = 18; // exponential decay of the step offset, per second
 const STEP_SMOOTH_SNAP = 0.02; // below this the offset is spent
 
-const world = new World(BLOCK_SIZE, WORLD_WIDTH);
+const world = new World(BLOCK_SIZE, WORLD_WIDTH_CHUNKS);
 
 const degToRad = (d: number) => (d * Math.PI) / 180;
 const up = vec3.create(0, 1, 0);
 
-const worldCenter = (WORLD_WIDTH * CHUNK_SIZE * BLOCK_SIZE) / 2;
+const worldCenter = (WORLD_WIDTH_CHUNKS * CHUNK_SIZE * BLOCK_SIZE) / 2;
 const cameraPos = vec3.create(worldCenter, worldCenter, worldCenter);
 const eyePos = vec3.create(worldCenter, worldCenter, worldCenter);
 let stepSmoothOffset = 0;
@@ -105,6 +116,8 @@ interface ChunkRenderData {
 	wireframeBindGroup: GPUBindGroup;
 	offsetBuffer: GPUBuffer;
 	offsetBindGroup: GPUBindGroup;
+	shadowCasterAlpha: number;
+	shadowWrapCount: number;
 	numVertices: number;
 }
 
@@ -133,10 +146,28 @@ async function main(): Promise<void> {
 	const presentationFormat = navigator.gpu.getPreferredCanvasFormat();
 	const device = await adapter.requestDevice();
 
+	// The pipeline is linear: textures are created as -srgb (decode on
+	// sample) and rendering goes through an -srgb view of the canvas
+	// (encode on write), so all shader math runs in linear light. WebGPU
+	// forbids configuring a canvas with an -srgb format directly; rendering
+	// through an -srgb view via viewFormats is the spec-blessed route.
+	function srgbVariantOf(format: GPUTextureFormat): GPUTextureFormat {
+		switch (format) {
+			case 'rgba8unorm':
+				return 'rgba8unorm-srgb';
+			case 'bgra8unorm':
+				return 'bgra8unorm-srgb';
+			default:
+				throw new Error(`No sRGB variant for canvas format ${format}`);
+		}
+	}
+	const renderTargetFormat = srgbVariantOf(presentationFormat);
+
 	context.configure({
 		device,
 		format: presentationFormat,
 		alphaMode: 'premultiplied',
+		viewFormats: [renderTargetFormat],
 		// COPY_SRC: the crush beam pass refracts a copy of the finished frame.
 		usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
 	});
@@ -155,7 +186,7 @@ async function main(): Promise<void> {
 		entries: [
 			{
 				binding: 0,
-				visibility: GPUShaderStage.VERTEX,
+				visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
 				buffer: { type: 'uniform' },
 			},
 		],
@@ -189,6 +220,16 @@ async function main(): Promise<void> {
 				visibility: GPUShaderStage.FRAGMENT,
 				texture: { sampleType: 'float', viewDimension: 'cube' },
 			},
+			{
+				binding: 5,
+				visibility: GPUShaderStage.FRAGMENT,
+				sampler: { type: 'comparison' },
+			},
+			{
+				binding: 6,
+				visibility: GPUShaderStage.FRAGMENT,
+				texture: { sampleType: 'depth', viewDimension: '2d' },
+			},
 		],
 	});
 
@@ -217,7 +258,7 @@ async function main(): Promise<void> {
 	});
 
 	const vertexBufferLayout: GPUVertexBufferLayout = {
-		arrayStride: (3 + 3 + 2 + 1 + 1) * 4, // pos, normal, uv, ao, texLayer (4 bytes each)
+		arrayStride: VOXEL_VERTEX_FLOATS * 4,
 		attributes: [
 			{ shaderLocation: 0, offset: 0, format: 'float32x3' }, // position
 			{ shaderLocation: 1, offset: 12, format: 'float32x3' }, // normal
@@ -227,32 +268,37 @@ async function main(): Promise<void> {
 		],
 	};
 
-	const pipeline = device.createRenderPipeline({
-		label: '3 attributes',
-		layout: mainPipelineLayout,
-		vertex: {
-			module,
-			entryPoint: 'vs',
-			buffers: [vertexBufferLayout],
-		},
-		fragment: {
-			module,
-			entryPoint: 'fs',
-			targets: [{ format: presentationFormat }],
-		},
-		primitive: {
-			cullMode: 'back',
-		},
-		depthStencil: {
-			depthWriteEnabled: true,
-			depthCompare: 'less',
-			format: 'depth24plus',
-		},
-	});
+	function createMainPipeline(sampleCount: number): GPURenderPipeline {
+		return device.createRenderPipeline({
+			label: `voxel pipeline ${String(sampleCount)}x`,
+			layout: mainPipelineLayout,
+			vertex: {
+				module,
+				entryPoint: 'vs',
+				buffers: [vertexBufferLayout],
+			},
+			fragment: {
+				module,
+				entryPoint: 'fs',
+				targets: [{ format: renderTargetFormat }],
+			},
+			primitive: {
+				cullMode: 'back',
+			},
+			depthStencil: {
+				depthWriteEnabled: true,
+				depthCompare: 'less',
+				format: 'depth24plus',
+			},
+			multisample: { count: sampleCount },
+		});
+	}
 
-	const barycentricCoordinatesBasedWireframePipeline =
-		device.createRenderPipeline({
-			label: 'barycentric coordinates based wireframe pipeline',
+	const pipelines = msaaVariants(createMainPipeline);
+
+	function createWireframePipeline(sampleCount: number): GPURenderPipeline {
+		return device.createRenderPipeline({
+			label: `barycentric coordinates based wireframe pipeline ${String(sampleCount)}x`,
 			layout: wireframePipelineLayout,
 			vertex: {
 				module: wireframeModule,
@@ -263,7 +309,7 @@ async function main(): Promise<void> {
 				entryPoint: 'fsBarycentricCoordinateBasedLines',
 				targets: [
 					{
-						format: presentationFormat,
+						format: renderTargetFormat,
 						blend: {
 							color: {
 								srcFactor: 'one',
@@ -285,7 +331,11 @@ async function main(): Promise<void> {
 				depthCompare: 'less-equal',
 				format: 'depth24plus',
 			},
+			multisample: { count: sampleCount },
 		});
+	}
+
+	const wireframePipelines = msaaVariants(createWireframePipeline);
 
 	// Load block textures into a texture array (one layer per block type)
 	const TEXTURE_SIZE = 1024;
@@ -300,7 +350,9 @@ async function main(): Promise<void> {
 	const blockTextureArray = device.createTexture({
 		label: 'block texture array',
 		size: [TEXTURE_SIZE, TEXTURE_SIZE, numLayers],
-		format: 'rgba8unorm',
+		// Native -srgb: PNG bytes are sRGB-encoded, so sampling decodes to
+		// linear and mip generation averages in linear light.
+		format: 'rgba8unorm-srgb',
 		mipLevelCount: numMipLevels(TEXTURE_SIZE, TEXTURE_SIZE),
 		usage:
 			GPUTextureUsage.TEXTURE_BINDING |
@@ -340,18 +392,40 @@ async function main(): Promise<void> {
 	});
 
 	// Uniform buffer layout (WGSL std140):
-	// mat4x4f  = 64 bytes (offset 0)
-	// vec3f    = 12 bytes (offset 64, aligned to 16) — eyePosition
-	// f32      = 4 bytes  (offset 76) — shininess (packs into vec3's trailing slot)
-	// f32      = 4 bytes  (offset 80) — specularStrength
-	// Total: 84 bytes, round up to 96 for 16-byte alignment
-	const uniformBufferSize = 96;
+	// mat4x4f  = 64 bytes (offset 0)   viewProjection
+	// vec3f    = 12 bytes (offset 64)  eyePosition
+	// f32      = 4 bytes  (offset 76)  shininess
+	// f32      = 4 bytes  (offset 80)  specularStrength
+	// f32      = 4 bytes  (offset 84)  fogStart
+	// f32      = 4 bytes  (offset 88)  fogEnd
+	// f32      = 4 bytes  (offset 92)  reflectivity
+	// mat4x4f  = 64 bytes (offset 96)  lightViewProjection
+	// f32 x 4  = 16 bytes (offset 160) shadow strength/bias/enabled/normal bias
+	// f32      = 4 bytes  (offset 176) renderMode
+	// f32      = 4 bytes  (offset 180) tonemapMode
+	// f32      = 4 bytes  (offset 184) exposure
+	// f32      = 4 bytes  (offset 188) skyIntensity
+	// f32      = 4 bytes  (offset 192) roughness
+	// (12 bytes pad — vec3f below needs 16-byte alignment)
+	// vec3f    = 12 bytes (offset 208) ambientLight (ambientColor × ambientLevel)
+	// f32      = 4 bytes  (offset 220) aoDirect
+	// vec3f    = 12 bytes (offset 224) sunLight (sunColor × sunIntensity)
+	// vec3f    = 12 bytes (offset 240) faceTablePos (+X east, +Y top, +Z south)
+	// vec3f    = 12 bytes (offset 256) faceTableNeg (−X west, −Y bottom, −Z north)
+	// Total: 272 bytes (struct rounds up to 16-byte alignment; 4B tail pad)
+	// Must match SHARED_UNIFORMS_WGSL in shader/shared.ts.
+	const uniformBufferSize = 272;
 	const uniformBuffer = device.createBuffer({
 		label: 'uniforms',
 		size: uniformBufferSize,
 		usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
 	});
 	const uniformValues = new Float32Array(uniformBufferSize / 4);
+	const terrainShadows = initTerrainShadows(
+		device,
+		chunkOffsetBGL,
+		uniformBuffer,
+	);
 
 	const blockTextureView = blockTextureArray.createView({
 		dimension: '2d-array',
@@ -405,9 +479,11 @@ async function main(): Promise<void> {
 			],
 		});
 
+		// Sized for the shadow shader's ChunkShadowUniform; the voxel and
+		// wireframe shaders read only the leading vec4f.
 		const offsetBuffer = device.createBuffer({
 			label: `chunk ${key} offset`,
-			size: 16, // vec4f
+			size: CHUNK_OFFSET_UNIFORM_FLOATS * 4,
 			usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
 		});
 
@@ -426,6 +502,8 @@ async function main(): Promise<void> {
 			wireframeBindGroup,
 			offsetBuffer,
 			offsetBindGroup,
+			shadowCasterAlpha: 1,
+			shadowWrapCount: 0,
 			numVertices,
 		});
 
@@ -518,7 +596,8 @@ async function main(): Promise<void> {
 	// Initialize skybox
 	const skybox: SkyboxResources = await initSkybox(
 		device,
-		presentationFormat,
+		renderTargetFormat,
+		uniformBuffer,
 	);
 
 	// Bind group for main shader
@@ -534,13 +613,15 @@ async function main(): Promise<void> {
 				binding: 4,
 				resource: skybox.texture.createView({ dimension: 'cube' }),
 			},
+			{ binding: 5, resource: terrainShadows.sampler },
+			{ binding: 6, resource: terrainShadows.view },
 		],
 	});
 
 	// Entity system (enemies, etc.)
 	const entityRenderer = initEntityRenderer(
 		device,
-		presentationFormat,
+		renderTargetFormat,
 		mainGroup0BGL,
 		bindGroup,
 	);
@@ -550,7 +631,7 @@ async function main(): Promise<void> {
 	// the shared group 0 (the VP-matrix uniform). No texture sampling.
 	const projectileRenderer = initProjectileRenderer(
 		device,
-		presentationFormat,
+		renderTargetFormat,
 		mainGroup0BGL,
 		bindGroup,
 	);
@@ -558,7 +639,7 @@ async function main(): Promise<void> {
 	// Void floor renderer — own pipeline, shares group-0 binding-0 (VP matrix).
 	const voidFloorRenderer = initVoidFloorRenderer(
 		device,
-		presentationFormat,
+		renderTargetFormat,
 		mainGroup0BGL,
 		bindGroup,
 	);
@@ -576,23 +657,106 @@ async function main(): Promise<void> {
 	// TODO: re-enable water once it supports chunked worlds
 
 	let depthTexture: GPUTexture;
+	let depthTextureView: GPUTextureView;
+	let depthTextureSampleCount = 0;
+	let msaaColorTexture: GPUTexture | undefined;
+	let msaaColorView: GPUTextureView | undefined;
+	let msaaColorTextureSampleCount = 0;
 
-	function ensureDepthTexture(width: number, height: number) {
+	function ensureDepthTexture(
+		width: number,
+		height: number,
+		sampleCount: number,
+	): void {
 		if (
 			!depthTexture ||
 			depthTexture.width !== width ||
-			depthTexture.height !== height
+			depthTexture.height !== height ||
+			depthTextureSampleCount !== sampleCount
 		) {
 			depthTexture?.destroy();
 			depthTexture = device.createTexture({
 				size: [width, height],
 				format: 'depth24plus',
+				sampleCount,
 				// TEXTURE_BINDING: the crush beam pass reads scene depth.
 				usage:
 					GPUTextureUsage.RENDER_ATTACHMENT |
 					GPUTextureUsage.TEXTURE_BINDING,
 			});
+			depthTextureView = depthTexture.createView();
+			depthTextureSampleCount = sampleCount;
 		}
+	}
+
+	function releaseMsaaColorTexture(): void {
+		msaaColorTexture?.destroy();
+		msaaColorTexture = undefined;
+		msaaColorView = undefined;
+		msaaColorTextureSampleCount = 0;
+	}
+
+	function getMsaaColorView(
+		width: number,
+		height: number,
+		sampleCount: number,
+	): GPUTextureView {
+		if (
+			!msaaColorTexture ||
+			!msaaColorView ||
+			msaaColorTexture.width !== width ||
+			msaaColorTexture.height !== height ||
+			msaaColorTextureSampleCount !== sampleCount
+		) {
+			msaaColorTexture?.destroy();
+			msaaColorTexture = device.createTexture({
+				label: 'MSAA color target',
+				size: [width, height],
+				format: renderTargetFormat,
+				sampleCount,
+				usage: GPUTextureUsage.RENDER_ATTACHMENT,
+			});
+			msaaColorView = msaaColorTexture.createView();
+			msaaColorTextureSampleCount = sampleCount;
+		}
+		return msaaColorView;
+	}
+
+	function clampCanvasDimension(size: number): number {
+		return Math.max(
+			1,
+			Math.min(Math.floor(size), device.limits.maxTextureDimension2D),
+		);
+	}
+
+	function resizeCanvasToDisplaySize(entry: ResizeObserverEntry): boolean {
+		const canvas = entry.target as HTMLCanvasElement;
+		const devicePixelSize = entry.devicePixelContentBoxSize?.[0];
+		const contentBoxSize = entry.contentBoxSize[0];
+		const cssWidth = contentBoxSize
+			? contentBoxSize.inlineSize
+			: entry.contentRect.width;
+		const cssHeight = contentBoxSize
+			? contentBoxSize.blockSize
+			: entry.contentRect.height;
+
+		const width = clampCanvasDimension(
+			devicePixelSize
+				? devicePixelSize.inlineSize
+				: cssWidth * window.devicePixelRatio,
+		);
+		const height = clampCanvasDimension(
+			devicePixelSize
+				? devicePixelSize.blockSize
+				: cssHeight * window.devicePixelRatio,
+		);
+
+		if (canvas.width === width && canvas.height === height) {
+			return false;
+		}
+		canvas.width = width;
+		canvas.height = height;
+		return true;
 	}
 
 	// ============================================
@@ -1258,7 +1422,77 @@ async function main(): Promise<void> {
 		requestAnimationFrame(tick);
 	}
 
-	BuildDebug(render, {
+	const chunkExtent = CHUNK_SIZE * BLOCK_SIZE;
+	const halfChunk = chunkExtent / 2;
+	const worldWrapWidth = WORLD_WIDTH_CHUNKS * CHUNK_SIZE * BLOCK_SIZE;
+	const halfWrapWidth = worldWrapWidth / 2;
+	const shadowWrapSelector = createShadowWrapSelector(
+		chunkExtent,
+		worldWrapWidth,
+	);
+	// Scratch reused for every per-chunk offset upload. Wrap slots past the
+	// selected count carry stale values from earlier chunks; the shadow draw's
+	// instance count gates them so they are never read.
+	const offsetData = new Float32Array(CHUNK_OFFSET_UNIFORM_FLOATS);
+
+	const smoothStep01 = (value: number): number => {
+		const t = Math.max(0, Math.min(1, value));
+		return t * t * (3 - 2 * t);
+	};
+
+	function chunkShadowCasterAlpha(
+		chunkRender: ChunkRenderData,
+		offsetX: number,
+		offsetZ: number,
+	): number {
+		const minX = chunkRender.cx * chunkExtent + offsetX;
+		const maxX = minX + chunkExtent;
+		const minY = chunkRender.cy * chunkExtent;
+		const maxY = minY + chunkExtent;
+		const minZ = chunkRender.cz * chunkExtent + offsetZ;
+		const maxZ = minZ + chunkExtent;
+
+		const dx =
+			cameraPos[0] < minX
+				? minX - cameraPos[0]
+				: cameraPos[0] > maxX
+					? cameraPos[0] - maxX
+					: 0;
+		const dy =
+			cameraPos[1] < minY
+				? minY - cameraPos[1]
+				: cameraPos[1] > maxY
+					? cameraPos[1] - maxY
+					: 0;
+		const dz =
+			cameraPos[2] < minZ
+				? minZ - cameraPos[2]
+				: cameraPos[2] > maxZ
+					? cameraPos[2] - maxZ
+					: 0;
+
+		const distance = Math.hypot(dx, dy, dz);
+		const fogRange = Math.max(
+			debuggerParams.fogEnd - debuggerParams.fogStart,
+			1,
+		);
+		const fogAlpha = smoothStep01(
+			(debuggerParams.fogEnd - distance) / fogRange,
+		);
+
+		// Vertical chunks stream before the default fog band. Fade shadow
+		// casters over the outer two vertical chunk bands so load/unload
+		// changes do not appear as hard shadow pops on nearby receivers.
+		const streamFadeEnd = VERTICAL_RADIUS * chunkExtent;
+		const streamFadeStart = Math.max(0, streamFadeEnd - chunkExtent * 2);
+		const streamAlpha = smoothStep01(
+			(streamFadeEnd - dy) / (streamFadeEnd - streamFadeStart),
+		);
+
+		return Math.min(fogAlpha, streamAlpha);
+	}
+
+	BuildDebug({
 		onSpawnEnemy: (shape, material, size, traits) => {
 			const hit = raycast(eyePos, cameraFront, world, DEBUG_SPAWN_REACH);
 			if (!hit) return; // nothing in front of the camera within reach
@@ -1324,30 +1558,51 @@ async function main(): Promise<void> {
 		const canvasTexture = context?.getCurrentTexture();
 		if (!canvasTexture) throw new Error('No canvasTexture found!');
 
-		ensureDepthTexture(canvasTexture.width, canvasTexture.height);
+		const sampleCount = MSAA_MODE[debuggerParams.msaa];
+		const canvasView = canvasTexture.createView({
+			format: renderTargetFormat,
+		});
+		ensureDepthTexture(
+			canvasTexture.width,
+			canvasTexture.height,
+			sampleCount,
+		);
+
+		const colorAttachment: GPURenderPassColorAttachment =
+			sampleCount === 1
+				? {
+						view: canvasView,
+						loadOp: 'clear',
+						storeOp: 'store',
+						clearValue: { r: 0, g: 0, b: 0, a: 0 }, // clear totally
+					}
+				: {
+						view: getMsaaColorView(
+							canvasTexture.width,
+							canvasTexture.height,
+							sampleCount,
+						),
+						resolveTarget: canvasView,
+						loadOp: 'clear',
+						storeOp: 'discard',
+						clearValue: { r: 0, g: 0, b: 0, a: 0 }, // clear totally
+					};
+		if (sampleCount === 1) {
+			releaseMsaaColorTexture();
+		}
 
 		const renderPassDescriptor: GPURenderPassDescriptor = {
 			label: 'main pass',
-			colorAttachments: [
-				{
-					view: canvasTexture.createView(),
-					loadOp: 'clear',
-					storeOp: 'store',
-					clearValue: { r: 0, g: 0, b: 0, a: 0 }, // clear totally
-				},
-			],
+			colorAttachments: [colorAttachment],
 			depthStencilAttachment: {
-				view: depthTexture.createView(),
+				view: depthTextureView,
 				depthClearValue: 1.0,
 				depthLoadOp: 'clear',
 				depthStoreOp: 'store',
 			},
 		};
 
-		const encoder = device.createCommandEncoder();
-		const pass = encoder.beginRenderPass(renderPassDescriptor);
-
-		const aspect = canvas.clientWidth / canvas.clientHeight;
+		const aspect = canvasTexture.width / canvasTexture.height;
 		const projection = mat4.perspective(
 			degToRad(60), // fieldOfView,
 			aspect,
@@ -1362,6 +1617,8 @@ async function main(): Promise<void> {
 		);
 		// Compute the view projection matrix
 		const viewProjectionMatrix = mat4.multiply(projection, viewMatrix);
+		const lightViewProjectionMatrix = computeLightViewProjection(cameraPos);
+		shadowWrapSelector.update(cameraPos);
 
 		// Upload uniforms: VP matrix + eye position + reflection params
 		uniformValues.set(viewProjectionMatrix);
@@ -1372,31 +1629,110 @@ async function main(): Promise<void> {
 		uniformValues[20] = debuggerParams.specularStrength; // specularStrength
 		uniformValues[21] = debuggerParams.fogStart; // fogStart
 		uniformValues[22] = debuggerParams.fogEnd; // fogEnd
+		uniformValues[23] = debuggerParams.reflectivity; // reflectivity
+		uniformValues.set(lightViewProjectionMatrix, 24);
+		uniformValues[40] = debuggerParams.shadowStrength;
+		uniformValues[41] = debuggerParams.shadowBias;
+		uniformValues[42] = debuggerParams.shadows ? 1 : 0;
+		uniformValues[43] = debuggerParams.shadowNormalBias;
+		uniformValues[44] = RENDER_MODE[debuggerParams.renderMode];
+		uniformValues[45] = TONEMAP_MODE[debuggerParams.tonemap];
+		uniformValues[46] = debuggerParams.exposure;
+		uniformValues[47] = debuggerParams.skyIntensity;
+		uniformValues[48] = debuggerParams.roughness;
+		uniformValues[52] =
+			debuggerParams.ambientColor.r * debuggerParams.ambientLevel;
+		uniformValues[53] =
+			debuggerParams.ambientColor.g * debuggerParams.ambientLevel;
+		uniformValues[54] =
+			debuggerParams.ambientColor.b * debuggerParams.ambientLevel;
+		uniformValues[55] = debuggerParams.aoDirect;
+		uniformValues[56] =
+			debuggerParams.sunColor.r * debuggerParams.sunIntensity;
+		uniformValues[57] =
+			debuggerParams.sunColor.g * debuggerParams.sunIntensity;
+		uniformValues[58] =
+			debuggerParams.sunColor.b * debuggerParams.sunIntensity;
+		uniformValues[60] = debuggerParams.faceEast;
+		uniformValues[61] = debuggerParams.faceTop;
+		uniformValues[62] = debuggerParams.faceSouth;
+		uniformValues[64] = debuggerParams.faceWest;
+		uniformValues[65] = debuggerParams.faceBottom;
+		uniformValues[66] = debuggerParams.faceNorth;
 		device.queue.writeBuffer(uniformBuffer, 0, uniformValues);
 
-		// Compute and upload per-chunk wrap offsets
-		const ww = world.widthChunks * CHUNK_SIZE * BLOCK_SIZE;
-		const hw = ww / 2;
-		const offsetData = new Float32Array(4);
-		const halfChunk = (CHUNK_SIZE * BLOCK_SIZE) / 2;
+		// Compute and upload per-chunk wrap offsets, shadow caster fade, and
+		// shadow wrap-image selection.
 		for (const chunkRender of chunkRenderMap.values()) {
-			const dx =
-				chunkRender.cx * CHUNK_SIZE * BLOCK_SIZE +
-				halfChunk -
-				cameraPos[0];
-			const dz =
-				chunkRender.cz * CHUNK_SIZE * BLOCK_SIZE +
-				halfChunk -
-				cameraPos[2];
+			const dx = chunkRender.cx * chunkExtent + halfChunk - cameraPos[0];
+			const dz = chunkRender.cz * chunkExtent + halfChunk - cameraPos[2];
+			const offsetX =
+				dx > halfWrapWidth
+					? -worldWrapWidth
+					: dx < -halfWrapWidth
+						? worldWrapWidth
+						: 0;
+			const offsetZ =
+				dz > halfWrapWidth
+					? -worldWrapWidth
+					: dz < -halfWrapWidth
+						? worldWrapWidth
+						: 0;
+			chunkRender.shadowCasterAlpha = chunkShadowCasterAlpha(
+				chunkRender,
+				offsetX,
+				offsetZ,
+			);
+			chunkRender.shadowWrapCount =
+				debuggerParams.shadows && chunkRender.shadowCasterAlpha > 0
+					? shadowWrapSelector.select(
+							chunkRender.cx * chunkExtent + halfChunk + offsetX,
+							chunkRender.cy * chunkExtent + halfChunk,
+							chunkRender.cz * chunkExtent + halfChunk + offsetZ,
+							offsetData,
+							4,
+						)
+					: 0;
 
-			offsetData[0] = dx > hw ? -ww : dx < -hw ? ww : 0;
-			offsetData[2] = dz > hw ? -ww : dz < -hw ? ww : 0;
-
+			offsetData[0] = offsetX;
+			offsetData[2] = offsetZ;
+			offsetData[3] = chunkRender.shadowCasterAlpha;
 			device.queue.writeBuffer(chunkRender.offsetBuffer, 0, offsetData);
 		}
 
+		const encoder = device.createCommandEncoder();
+		// Skipped entirely when shadows are off; the stale map never reaches
+		// the image because shadowsEnabled zeroes the mix in the shaders.
+		if (debuggerParams.shadows) {
+			const shadowPass = encoder.beginRenderPass({
+				label: 'terrain shadow pass',
+				colorAttachments: [],
+				depthStencilAttachment: {
+					view: terrainShadows.view,
+					depthClearValue: 1,
+					depthLoadOp: 'clear',
+					depthStoreOp: 'store',
+				},
+			});
+
+			shadowPass.setPipeline(terrainShadows.pipeline);
+			shadowPass.setBindGroup(0, terrainShadows.bindGroup);
+			for (const chunkRender of chunkRenderMap.values()) {
+				if (chunkRender.shadowWrapCount === 0) continue;
+				shadowPass.setBindGroup(1, chunkRender.offsetBindGroup);
+				shadowPass.setVertexBuffer(0, chunkRender.vertexBuffer);
+				shadowPass.draw(
+					chunkRender.numVertices,
+					chunkRender.shadowWrapCount,
+				);
+			}
+			shadowPass.end();
+		}
+
+		const pass = encoder.beginRenderPass(renderPassDescriptor);
+
 		// Draw all chunk meshes
-		pass.setPipeline(pipeline);
+		pass.setPipeline(pipelines[sampleCount]);
 		pass.setBindGroup(0, bindGroup);
 		for (const chunkRender of chunkRenderMap.values()) {
 			pass.setBindGroup(1, chunkRender.offsetBindGroup);
@@ -1407,7 +1743,7 @@ async function main(): Promise<void> {
 
 		// Draw wireframes
 		if (debuggerParams.wireframe) {
-			pass.setPipeline(barycentricCoordinatesBasedWireframePipeline);
+			pass.setPipeline(wireframePipelines[sampleCount]);
 			for (const chunkRender of chunkRenderMap.values()) {
 				pass.setBindGroup(0, chunkRender.wireframeBindGroup);
 				pass.setBindGroup(1, chunkRender.offsetBindGroup);
@@ -1430,48 +1766,65 @@ async function main(): Promise<void> {
 		}
 
 		// Draw entities (after terrain, before skybox)
-		entityManager.draw(pass, debuggerParams.enemyXray);
+		entityManager.draw(pass, sampleCount, debuggerParams.enemyXray);
 
 		// Draw projectiles — own pipeline, slot before skybox so the
 		// less-equal cubemap pass is the final color contributor.
-		projectileManager.draw(pass);
+		projectileManager.draw(pass, sampleCount);
 
 		// Draw skybox (after geometry, uses less-equal depth test)
-		drawSkybox(pass, device, skybox, viewMatrix, projection);
+		if (debuggerParams.renderMode === 'Final') {
+			drawSkybox(
+				pass,
+				device,
+				skybox,
+				viewMatrix,
+				projection,
+				sampleCount,
+			);
+		}
 
-		// Draw void floor planes last — over the sky, occluded by terrain.
-		// Ascending Y so the surface composites over the lethal line. Colors
-		// are placeholder debug fills; the real void shader swaps in later.
-		drawVoidFloor(
-			pass,
-			device,
-			voidFloorRenderer,
-			cameraPos[0],
-			cameraPos[2],
-			VOID_PLANE_HALF_EXTENT,
-			[
-				{
-					y: voidLethalY(voidFloorState, BLOCK_SIZE),
-					color: [0.0, 0.0, 0.0, 0.5],
-				},
-				{ y: voidFloorState.surfaceY, color: [0.15, 0.15, 0.25, 0.3] },
-			],
-		);
+		if (debuggerParams.renderMode === 'Final') {
+			// Draw void floor planes last — over the sky, occluded by terrain.
+			// Ascending Y so the surface composites over the lethal line. Colors
+			// are placeholder debug fills; the real void shader swaps in later.
+			drawVoidFloor(
+				pass,
+				device,
+				voidFloorRenderer,
+				cameraPos[0],
+				cameraPos[2],
+				VOID_PLANE_HALF_EXTENT,
+				[
+					{
+						y: voidLethalY(voidFloorState, BLOCK_SIZE),
+						color: [0.0, 0.0, 0.0, 0.5],
+					},
+					{
+						y: voidFloorState.surfaceY,
+						color: [0.15, 0.15, 0.25, 0.3],
+					},
+				],
+				sampleCount,
+			);
+		}
 
 		pass.end();
 
 		// Crush telegraph beams — their own copy + pass, since the shimmer
 		// refracts the finished frame (terrain, sky, void planes and all).
-		drawCrushBeams(
-			encoder,
-			device,
-			crushBeamRenderer,
-			canvasTexture,
-			depthTexture,
-			viewProjectionMatrix,
-			eyePos,
-			entityManager.collectCrushBeams(),
-		);
+		if (debuggerParams.renderMode === 'Final') {
+			drawCrushBeams(
+				encoder,
+				device,
+				crushBeamRenderer,
+				canvasTexture,
+				depthTexture,
+				viewProjectionMatrix,
+				eyePos,
+				entityManager.collectCrushBeams(),
+			);
+		}
 
 		const commandBuffer = encoder.finish();
 		device.queue.submit([commandBuffer]);
@@ -1585,27 +1938,16 @@ async function main(): Promise<void> {
 
 	const observer = new ResizeObserver((entries) => {
 		for (const entry of entries) {
-			const canvas = entry.target as HTMLCanvasElement;
-			const boxSize = entry.contentBoxSize[0];
-			const width = boxSize
-				? boxSize.inlineSize
-				: entry.contentRect.width;
-			const height = boxSize
-				? boxSize.blockSize
-				: entry.contentRect.height;
-			canvas.width = Math.max(
-				1,
-				Math.min(width, device.limits.maxTextureDimension2D),
-			);
-			canvas.height = Math.max(
-				1,
-				Math.min(height, device.limits.maxTextureDimension2D),
-			);
-			// re-render
-			render();
+			if (resizeCanvasToDisplaySize(entry)) {
+				render();
+			}
 		}
 	});
-	observer.observe(canvas);
+	try {
+		observer.observe(canvas, { box: 'device-pixel-content-box' });
+	} catch {
+		observer.observe(canvas);
+	}
 
 	// Start animation loop after all initialization is complete
 	requestAnimationFrame((t) => {

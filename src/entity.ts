@@ -1150,11 +1150,12 @@ export class EntityManager {
 		return startCubeTip(entity, this.world, direction);
 	}
 
-	draw(pass: GPURenderPassEncoder, xray = false): void {
+	draw(pass: GPURenderPassEncoder, sampleCount: number, xray = false): void {
 		drawEntities(
 			pass,
 			this.renderer,
 			this.entities.map((e) => e.renderData),
+			sampleCount,
 			xray,
 		);
 	}

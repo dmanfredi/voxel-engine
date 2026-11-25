@@ -8,6 +8,7 @@ Project-wide docs and loose notes that do not need a narrower home yet.
 
 - `GAME-DESIGN.md` - game concept and design pillars. Git-ignored.
 - `TECHNICAL-ROADMAP.md` - phased plan and progress snapshot. Git-ignored; some status is known stale.
+- `graphics-experiments.md` - linear pipeline, lighting model history, specular and tonemap experiments.
 - `Parquet-Parquet-Parquet.txt` - tiny loose scrap.
 
 ## systems/
@@ -38,6 +39,8 @@ Dated after-action reports. These are historical context and decision records, n
 - `session-2026-03-31-worker-meshing.md` - worker meshing and scheduler design.
 - `session-2026-04-05-gc-investigation.md` - GC investigation and profiler lessons.
 - `session-2026-08-18-build-pivot.md` - why building became a projectile; the abandoned build outline.
+
+- `session-2026-09-20-graphics-integration.md` - branch history audit and graphics/gameplay integration decisions.
 
 ## proposals/
 

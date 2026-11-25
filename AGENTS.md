@@ -25,17 +25,18 @@ No test framework is configured.
 
 The `requestAnimationFrame` loop advances player movement, the rising void, auto-climb, spawning, entities, projectiles, growths, tool cooldowns, and held-button autofire. Runtime world mutations notify the chunk remesher and invalidate the shared enemy flow field where appropriate.
 
-Rendering uses one `GPURenderPassEncoder` with different pipelines in this order:
+Each frame first renders depth-only terrain shadows through `src/shadow.ts`, using texel-snapped sun projection and selected wrapped chunk instances. The main `GPURenderPassEncoder` then draws these pipelines in order:
 
 1. Textured voxel terrain with depth writes.
 2. Optional barycentric wireframe overlay.
 3. Entities.
 4. Projectiles.
-5. Skybox at depth `1.0` with `less-equal` depth testing.
+5. Skybox at depth `1.0` with `less-equal` depth testing in Final render mode.
 6. Translucent void-floor planes.
-7. Crush telegraph beams over the scene.
 
-Rendering also runs on resize. The former targeted-block highlight was removed; do not assume an outline or ghost-preview pipeline still exists.
+After that pass ends (and any MSAA resolve), the **crush telegraph** (`src/crush-beam-renderer.ts`) runs as its own copy + pass when a beam is live in Final render mode: it copies the finished canvas and redraws it through a full-screen heat-shimmer composite that reads scene depth. That is why the canvas is configured with `COPY_SRC` and the depth texture with `TEXTURE_BINDING`. It works on the tonemapped image in display space, so it draws through the canvas's plain format rather than the sRGB view, and its pipeline variants follow the depth texture's sample count while its own target stays single-sampled.
+
+Rendering uses linear light: texture sampling decodes sRGB, shaders apply tonemapping, and the canvas sRGB view encodes output. All active pipelines support the selected sample count through `msaaVariants` in `src/render-config.ts`; color and depth attachments must agree. Canvas dimensions account for device pixel ratio. Rendering also runs on resize. The former targeted-block highlight was removed; do not assume an outline or ghost-preview pipeline still exists.
 
 ### Chunk And Mesh Generation
 
@@ -54,8 +55,8 @@ Important mesher invariants:
 
 ### Player Physics And Collision
 
-- `src/movement.ts` implements Minecraft-like tick-scaled player physics and freecam.
-- `src/collision.ts` resolves the player's AABB against the voxel grid axis-by-axis in X, Z, then Y order.
+- `src/movement.ts` implements Minecraft-like tick-scaled player physics and freecam. Jumps clamp away downward velocity and add to upward velocity. Landing restores the mid-air jump charge; cooldown is time-based.
+- `src/collision.ts` resolves the player's AABB against the voxel grid axis-by-axis in X, Z, then Y order. Auto-step retries blocked horizontal motion from a raised start when grounded, requiring full AABB clearance at the landing; see `notes/systems/auto-step.md`.
 - `src/auto-climb.ts` can place a scaffold beneath the player during the post-jump activation window. It is a gameplay placement path and spends BP.
 
 The player is intentionally not an entity. Player-vs-entity interactions are routed explicitly through the entity physics/interaction code. Read `notes/systems/entity-physics-and-ai.md` before revisiting player-as-entity work.
@@ -105,9 +106,9 @@ The player's interface to the world lives in `src/tool.ts`, `src/projectile.ts`,
 - Tools are singletons stored in nullable `gameState.tools` hotbar slots; `gameState.selectedToolIndex` selects the active slot. Mutable cooldowns persist across slot switches.
 - LMB fires the tool's mining projectile. RMB either fires a paired build projectile/growth profile or, for tools without that pair, performs raycast-dependent instant placement through a `BuildProfile`.
 - `canFire(tool, side, gameState)` is the shared gate for cooldown, BP, and player-hit lockout checks. LMB and RMB autofire while held when their mode supports it.
-- `ProjectileEffect.Mine` sweep-breaks every solid cell reported by its hitbox, then spends strength by block hardness. `ProjectileEffect.Build` stops at its first solid contact and reports an `ImpactContext`; it does not mine.
+- `ProjectileEffect.Mine` sweep-breaks every solid cell reported by its hitbox, then spends strength by block hardness. `ProjectileEffect.Build` stops at its first solid contact and reports an `ImpactContext`; it does not mine. Flight expiry also reports an impact site, with `GrowthProfile.requiresContact` deciding whether a faceless site builds anything.
 - Projectile motion supports normalized timing functions from `src/timing.ts`. The manager differences the timing curve over each frame and collision-samples motion in at most half-block substeps to prevent tunneling.
-- Projectiles use OBB or compound hitboxes, wrap canonically in X/Z, and apply player-relative wrapping only to rendering. They currently phase through entities.
+- Projectiles use OBB or compound hitboxes, wrap canonically in X/Z, and apply player-relative wrapping only to rendering. Entity occupancy participates in projectile solidity checks. Mine bolts terminate after the contact sweep; build impacts against an entity report the site one cell farther along travel so the structure can grow into the sphere.
 
 A build impact hands off to `GrowthManager`:
 
@@ -123,30 +124,35 @@ See `notes/systems/projectile-and-tool-system.md` and `notes/systems/growth-and-
 
 `world.setBlock` is the low-level mutation primitive for terrain generation, chunk streaming, block breaking, and other rule-free writes.
 
-Gameplay-driven single-cell placement should go through `tryPlaceBlock(world, entityManager, bx, by, bz, blockId)` from `src/placement.ts`, which rejects entity overlap and invalidates the flow field after a successful write. Use it for instant RMB placement, auto-climb, and similar rule-aware paths unless bypassing gameplay rules is intentional.
+Gameplay-driven single-cell placement should go through `tryPlaceBlock(world, entityManager, bx, by, bz, blockId)` from `src/placement.ts`, which rejects sphere overlap and invalidates the flow field after a successful write. Use it for instant RMB placement, auto-climb, and similar rule-aware paths unless bypassing gameplay rules is intentional.
 
-Multi-cell/rate-based placers such as `GrowthManager` use `canPlaceBlock()` first. It is stricter than `tryPlaceBlock()` because it also requires the destination to be air. After validating and charging, the manager writes directly and emits one batched invalidation/remesh notification.
+Multi-cell/rate-based placers such as `GrowthManager` use `cellIsFree()` to test world geometry without rejecting entity overlap. After validating and charging, growth writes directly, welds any contacted sphere, and emits one batched invalidation/remesh notification. Welding freezes movement only: pursuit and voxel resolution stop, velocity is pinned, and mass becomes infinite. Welded spheres still block projectiles and single-cell placement, collide with spheres, and register player contact; ordinary no-path despawn leads to their telegraphed detonation. Sphere-vs-player depenetration still moves the sphere, not the player.
 
 ### Rising Void
 
 `src/void-floor.ts` owns the presentation-independent rising hazard. It tracks one surface Y plus Safe, Grace, and Lethal bands; the lethal boundary is also the chunk-deletion floor. `src/void-floor-renderer.ts` draws the current placeholder planes. Effects and death handling are callbacks rather than GPU or UI dependencies in the logic module.
 
-### Shaders
+### Shaders And Lighting
 
-WGSL is stored as TypeScript string constants:
+WGSL is stored in TypeScript strings. `src/shader/shared.ts` owns the shared uniform struct, block-material LUT generation, sky sampling, split specular, face lighting, and tonemap helpers. Render/debug mode constants come from `src/render-config.ts`. Every sky read uses `SKY_SAMPLE_WGSL` so dome, fog, and reflection intensity stay consistent.
 
-- `src/shader/voxel.ts`: main voxel vertex/fragment shader.
-- `src/shader/wireframe.ts`: barycentric edge detection with smooth antialiasing.
-- `src/shader/shared.ts`: reusable material and binding declarations.
-- `src/shader/crush-beam.ts`: Crush telegraph shader.
-- `src/shader/void-floor.ts`: void-floor shader seam.
-- `src/skybox.ts`: cubemap sampling, texture loading, and mipmap generation.
-- Entity and projectile WGSL remain embedded in their renderer modules.
+Terrain lighting (`src/shader/voxel.ts`) is authored in linear space: ambient color times ambient level times AO, plus sun color times sun intensity times a six-face lighting table times shadow visibility. `aoDirect` controls AO on direct light. `FACE_LIGHT_WGSL` evaluates the table with squared-normal blending, giving exact axis-aligned values and smooth arbitrary-normal interpolation. PCF shadow sampling removes only direct sunlight.
+
+`SPECULAR_WGSL` separates a shadow-gated white Blinn-Phong sun glint from a Fresnel sky mirror. Per-material reflectivity scales the mirror, and roughness selects the cubemap mip. These are box-filtered mips, not a GGX prefilter. Tonemapping follows lighting and sky-sampled fog; the debug panel exposes curve, exposure, and sky intensity.
+
+- `src/entity-renderer.ts` retains its gamma-era brightness model deliberately, with shared split specular and tonemapping. Main's effect tints and enemy X-ray rendering remain supported. Terrain-model adoption for entities is deferred.
+- `src/shadow.ts` owns terrain shadow resources, caster pipeline, and wrap-image selection. Entities do not cast shadows.
+- `src/shader/wireframe.ts` uses barycentric edge detection.
+- `src/skybox.ts` loads the cubemap and generates its mips.
+- Projectile and void-floor renderers are gameplay visualizations with independent shaders; they must use the same output format and sample count as the main pass. The Crush beam renderer is the exception: a post-process on the resolved frame.
+
+Read `notes/graphics-experiments.md` before lighting changes, particularly the deliberately abandoned hemisphere-lighting model.
 
 ### Supporting Modules
 
-- `src/block.ts`: block IDs, registry, properties, and worker serialization helpers.
+- `src/block.ts`: block IDs, registry, mining hardness, rendering properties, and worker serialization helpers. Shading LUTs are generated from its material properties.
 - `src/world.ts`: chunk-based storage with horizontal X/Z wrapping. Block queries wrap internally.
+- `src/chunk.ts`: shared chunk size and horizontal world width constants used by rendering and terrain generation.
 - `src/chunk-loader.ts`: vertical streaming and deletion below the void floor.
 - `src/raycast.ts`: DDA voxel raycasting for block targeting.
 - `src/game-state.ts`: BP, hit lockout, nullable hotbar slots, and selected slot.
@@ -202,6 +208,8 @@ Dead code kept as a warning record is acceptable when it explains why a tempting
 
 Start at `notes/_index.md`. System notes contain durable subsystem decisions, session notes are historical context, and proposals describe designed but unimplemented work. Some top-level status snapshots are explicitly stale, so verify status against code and recent commits.
 
+- `notes/graphics-experiments.md`: linear rendering, tonemapping, split specular, roughness, and lighting experiments.
+- `notes/systems/auto-step.md`: guarded one-block ledge stepping and view smoothing.
 - `notes/systems/entity-system.md`: entity taxonomy, rendering, lifecycle, traits, and shape dispatch.
 - `notes/systems/entity-physics-and-ai.md`: physics model, AI dispatch, wrapping, and deferred decisions.
 - `notes/systems/spawning-and-despawning.md`: terrain-driven spawning, Director pacing, death, and despawn coupling.

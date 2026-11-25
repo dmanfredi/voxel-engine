@@ -1,5 +1,11 @@
 import { mat4, type Mat4 } from 'wgpu-matrix';
 import { generateMips, numMipLevels } from './mipmap';
+import {
+	SHARED_UNIFORMS_WGSL,
+	SKY_SAMPLE_WGSL,
+	TONEMAP_WGSL,
+} from './shader/shared';
+import { msaaVariants } from './render-config';
 import skyPx from '../assets/skybox-sunny/px.png';
 import skyNx from '../assets/skybox-sunny/nx.png';
 import skyPy from '../assets/skybox-sunny/py.png';
@@ -8,7 +14,7 @@ import skyPz from '../assets/skybox-sunny/pz.png';
 import skyNz from '../assets/skybox-sunny/nz.png';
 
 export interface SkyboxResources {
-	pipeline: GPURenderPipeline;
+	pipelines: Record<number, GPURenderPipeline>;
 	bindGroup: GPUBindGroup;
 	uniformBuffer: GPUBuffer;
 	uniformValues: Float32Array<ArrayBuffer>;
@@ -22,7 +28,11 @@ interface TextureOptions {
 }
 
 const SKYBOX_SHADER = /* wgsl */ `
-	struct Uniforms {
+	${TONEMAP_WGSL}
+	${SKY_SAMPLE_WGSL}
+	${SHARED_UNIFORMS_WGSL}
+
+	struct SkyUniforms {
 		viewDirectionProjectionInverse: mat4x4f,
 	};
 
@@ -31,9 +41,10 @@ const SKYBOX_SHADER = /* wgsl */ `
 		@location(0) pos: vec4f,
 	};
 
-	@group(0) @binding(0) var<uniform> uni: Uniforms;
+	@group(0) @binding(0) var<uniform> skyUni: SkyUniforms;
 	@group(0) @binding(1) var ourSampler: sampler;
 	@group(0) @binding(2) var ourTexture: texture_cube<f32>;
+	@group(0) @binding(3) var<uniform> uni: Uniforms;
 
 	@vertex fn vs(@builtin(vertex_index) vNdx: u32) -> VSOutput {
 		let pos = array(
@@ -48,8 +59,9 @@ const SKYBOX_SHADER = /* wgsl */ `
 	}
 
 	@fragment fn fs(vsOut: VSOutput) -> @location(0) vec4f {
-		let t = uni.viewDirectionProjectionInverse * vsOut.pos;
-		return textureSample(ourTexture, ourSampler, normalize(t.xyz / t.w) * vec3f(1, 1, -1));
+		let t = skyUni.viewDirectionProjectionInverse * vsOut.pos;
+		let sky = sampleSky(ourTexture, ourSampler, normalize(t.xyz / t.w), uni.skyIntensity);
+		return vec4f(applyTonemap(sky, uni.exposure, uni.tonemapMode), 1.0);
 	}
 `;
 
@@ -71,7 +83,9 @@ async function loadCubemapTexture(
 	}
 
 	const texture = device.createTexture({
-		format: 'rgba8unorm',
+		// Native -srgb: PNG bytes are sRGB-encoded, so sampling decodes to
+		// linear and mip generation averages in linear light.
+		format: 'rgba8unorm-srgb',
 		mipLevelCount: options.mips
 			? numMipLevels(source.width, source.height)
 			: 1,
@@ -99,27 +113,60 @@ async function loadCubemapTexture(
 
 export async function initSkybox(
 	device: GPUDevice,
-	presentationFormat: GPUTextureFormat,
+	targetFormat: GPUTextureFormat,
+	sharedUniformBuffer: GPUBuffer,
 ): Promise<SkyboxResources> {
 	const module = device.createShaderModule({
 		label: 'skybox shader',
 		code: SKYBOX_SHADER,
 	});
 
-	const pipeline = device.createRenderPipeline({
-		label: 'skybox pipeline',
-		layout: 'auto',
-		vertex: { module },
-		fragment: {
-			module,
-			targets: [{ format: presentationFormat }],
-		},
-		depthStencil: {
-			depthWriteEnabled: false,
-			depthCompare: 'less-equal',
-			format: 'depth24plus',
-		},
+	const bindGroupLayout = device.createBindGroupLayout({
+		label: 'skybox bind group layout',
+		entries: [
+			{
+				binding: 0,
+				visibility: GPUShaderStage.FRAGMENT,
+				buffer: { type: 'uniform' },
+			},
+			{
+				binding: 1,
+				visibility: GPUShaderStage.FRAGMENT,
+				sampler: { type: 'filtering' },
+			},
+			{
+				binding: 2,
+				visibility: GPUShaderStage.FRAGMENT,
+				texture: { sampleType: 'float', viewDimension: 'cube' },
+			},
+			{
+				binding: 3,
+				visibility: GPUShaderStage.FRAGMENT,
+				buffer: { type: 'uniform' },
+			},
+		],
 	});
+	const pipelineLayout = device.createPipelineLayout({
+		bindGroupLayouts: [bindGroupLayout],
+	});
+
+	function createSkyboxPipeline(sampleCount: number): GPURenderPipeline {
+		return device.createRenderPipeline({
+			label: `skybox pipeline ${String(sampleCount)}x`,
+			layout: pipelineLayout,
+			vertex: { module },
+			fragment: {
+				module,
+				targets: [{ format: targetFormat }],
+			},
+			depthStencil: {
+				depthWriteEnabled: false,
+				depthCompare: 'less-equal',
+				format: 'depth24plus',
+			},
+			multisample: { count: sampleCount },
+		});
+	}
 
 	const texture = await loadCubemapTexture(
 		device,
@@ -143,16 +190,17 @@ export async function initSkybox(
 
 	const bindGroup = device.createBindGroup({
 		label: 'skybox bind group',
-		layout: pipeline.getBindGroupLayout(0),
+		layout: bindGroupLayout,
 		entries: [
 			{ binding: 0, resource: { buffer: uniformBuffer } },
 			{ binding: 1, resource: sampler },
 			{ binding: 2, resource: texture.createView({ dimension: 'cube' }) },
+			{ binding: 3, resource: { buffer: sharedUniformBuffer } },
 		],
 	});
 
 	return {
-		pipeline,
+		pipelines: msaaVariants(createSkyboxPipeline),
 		bindGroup,
 		uniformBuffer,
 		uniformValues,
@@ -167,6 +215,7 @@ export function drawSkybox(
 	resources: SkyboxResources,
 	viewMatrix: Mat4,
 	projectionMatrix: Mat4,
+	sampleCount: number,
 ): void {
 	// Create view matrix with translation removed (rotation only)
 	const viewRotationOnly = mat4.clone(viewMatrix);
@@ -193,7 +242,7 @@ export function drawSkybox(
 	);
 
 	// Draw the skybox
-	pass.setPipeline(resources.pipeline);
+	pass.setPipeline(resources.pipelines[sampleCount]);
 	pass.setBindGroup(0, resources.bindGroup);
 	pass.draw(3);
 }

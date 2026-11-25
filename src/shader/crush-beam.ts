@@ -19,7 +19,16 @@
 // their visual (rare — few cubes telegraph at once).
 export const MAX_CRUSH_BEAMS = 8;
 
-const CrushBeamShader = /*wgsl*/ `
+/**
+ * `sampleCount` is the scene depth's, which follows the MSAA setting; the beam
+ * pass itself always draws single-sampled. `textureLoad`'s last argument is a
+ * mip level on the single-sampled depth type and a sample index on the
+ * multisampled one, so a literal 0 serves both.
+ */
+export function buildCrushBeamShader(sampleCount: number): string {
+	const depthType =
+		sampleCount > 1 ? 'texture_depth_multisampled_2d' : 'texture_depth_2d';
+	return /*wgsl*/ `
 	const MAX_BEAMS = ${String(MAX_CRUSH_BEAMS)}u;
 	// Heat-cell frequency per world unit; Y is denser so ripples read as
 	// horizontal bands rising, the way heat haze does.
@@ -47,7 +56,7 @@ const CrushBeamShader = /*wgsl*/ `
 
 	@group(0) @binding(0) var<uniform> frame: Frame;
 	@group(0) @binding(1) var sceneColor: texture_2d<f32>;
-	@group(0) @binding(2) var sceneDepth: texture_depth_2d;
+	@group(0) @binding(2) var sceneDepth: ${depthType};
 	@group(0) @binding(3) var sceneSampler: sampler;
 
 	@vertex fn vs(@builtin(vertex_index) v: u32) -> @builtin(position) vec4f {
@@ -163,5 +172,4 @@ const CrushBeamShader = /*wgsl*/ `
 		return vec4f(scene.rgb * keep + emit, scene.a * keep + (1.0 - keep));
 	}
 `;
-
-export default CrushBeamShader;
+}

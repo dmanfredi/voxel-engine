@@ -10,9 +10,9 @@ export interface BlockProperties {
 	solid: boolean;
 	textureScale: number;
 	restitution: number;
-	/** Phong exponent for this material (higher = tighter highlight). */
+	/** Sun-glint Blinn-Phong exponent (higher = tighter highlight). */
 	shininess: number;
-	/** Specular highlight intensity multiplier. */
+	/** Sun-glint intensity multiplier. */
 	specularStrength: number;
 	/**
 	 * Mining resistance. Projectiles subtract this from their strength on
@@ -21,6 +21,10 @@ export interface BlockProperties {
 	 * AIR is 0 — projectiles skip air entirely, no break attempt.
 	 */
 	hardness: number;
+	/** 0..1 scale on the Fresnel-weighted sky reflection (0 = matte). */
+	reflectivity: number;
+	/** 0..1 blur of the sky reflection (0 = mirror, 1 = fully diffuse). */
+	roughness: number;
 }
 
 export class BlockRegistry {
@@ -76,6 +80,8 @@ blockRegistry.register(AIR, {
 	shininess: 0,
 	specularStrength: 0,
 	hardness: 0,
+	reflectivity: 0,
+	roughness: 0,
 });
 blockRegistry.register(MARBLE, {
 	name: 'marble',
@@ -85,6 +91,8 @@ blockRegistry.register(MARBLE, {
 	shininess: 8,
 	specularStrength: 0.17,
 	hardness: 1,
+	reflectivity: 0.3,
+	roughness: 0.3,
 });
 blockRegistry.register(BRICK, {
 	name: 'brick',
@@ -94,13 +102,17 @@ blockRegistry.register(BRICK, {
 	shininess: 20,
 	specularStrength: 0.105,
 	hardness: 4,
+	reflectivity: 0,
+	roughness: 0.9,
 });
 blockRegistry.register(DARK_MARBLE, {
 	name: 'darkMarble',
 	solid: true,
 	textureScale: 6,
 	restitution: 0.4,
-	shininess: 5,
-	specularStrength: 0.5,
 	hardness: 10,
+	shininess: 3,
+	specularStrength: 0.05,
+	reflectivity: 0.4,
+	roughness: 0.15,
 });

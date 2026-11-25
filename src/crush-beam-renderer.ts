@@ -8,10 +8,17 @@
  * crosses a beam column. Scene depth clips each column per pixel, so terrain
  * in front of the lane occludes it while the visible part still shimmers.
  * When no beam is live the copy and the pass are skipped entirely.
+ *
+ * This is a post-process on the resolved, tonemapped image, so it deliberately
+ * draws through the canvas's plain format rather than the -srgb view the scene
+ * uses: beam colors are final display values, independent of exposure and
+ * tonemap mode, and tint alpha stays perceptual. Blending in linear light
+ * would overpower dark surfaces.
  */
 
 import { mat4, type Mat4, type Vec3 } from 'wgpu-matrix';
-import CrushBeamShader, { MAX_CRUSH_BEAMS } from './shader/crush-beam';
+import { msaaVariants } from './render-config';
+import { buildCrushBeamShader, MAX_CRUSH_BEAMS } from './shader/crush-beam';
 
 // invViewProj (16) + eye (3) + beamCount (1) + beams (12 each). Matches `Frame`.
 const FRAME_HEADER_FLOATS = 20;
@@ -20,8 +27,9 @@ const FRAME_UNIFORM_SIZE =
 	(FRAME_HEADER_FLOATS + BEAM_FLOATS * MAX_CRUSH_BEAMS) * 4;
 
 export interface CrushBeamRenderer {
-	pipeline: GPURenderPipeline;
-	bindGroupLayout: GPUBindGroupLayout;
+	/** Keyed by scene depth sample count — the depth binding's type differs. */
+	pipelines: Record<number, GPURenderPipeline>;
+	bindGroupLayouts: Record<number, GPUBindGroupLayout>;
 	uniformBuffer: GPUBuffer;
 	f32: Float32Array<ArrayBuffer>;
 	u32: Uint32Array<ArrayBuffer>;
@@ -83,51 +91,56 @@ export function initCrushBeamRenderer(
 	device: GPUDevice,
 	presentationFormat: GPUTextureFormat,
 ): CrushBeamRenderer {
-	const module = device.createShaderModule({
-		label: 'crush beam shader',
-		code: CrushBeamShader,
-	});
-
-	const bindGroupLayout = device.createBindGroupLayout({
-		label: 'crush beam group 0',
-		entries: [
-			{
-				binding: 0,
-				visibility: GPUShaderStage.FRAGMENT,
-				buffer: { type: 'uniform' },
+	const bindGroupLayouts: Record<number, GPUBindGroupLayout> = {};
+	const pipelines = msaaVariants((sampleCount) => {
+		const module = device.createShaderModule({
+			label: `crush beam shader ${String(sampleCount)}x depth`,
+			code: buildCrushBeamShader(sampleCount),
+		});
+		const bindGroupLayout = device.createBindGroupLayout({
+			label: `crush beam group 0 ${String(sampleCount)}x depth`,
+			entries: [
+				{
+					binding: 0,
+					visibility: GPUShaderStage.FRAGMENT,
+					buffer: { type: 'uniform' },
+				},
+				{
+					binding: 1,
+					visibility: GPUShaderStage.FRAGMENT,
+					texture: { sampleType: 'float' },
+				},
+				{
+					binding: 2,
+					visibility: GPUShaderStage.FRAGMENT,
+					texture: {
+						sampleType: 'depth',
+						multisampled: sampleCount > 1,
+					},
+				},
+				{
+					binding: 3,
+					visibility: GPUShaderStage.FRAGMENT,
+					sampler: { type: 'filtering' },
+				},
+			],
+		});
+		bindGroupLayouts[sampleCount] = bindGroupLayout;
+		return device.createRenderPipeline({
+			label: `crush beam pipeline ${String(sampleCount)}x depth`,
+			layout: device.createPipelineLayout({
+				bindGroupLayouts: [bindGroupLayout],
+			}),
+			vertex: { module, entryPoint: 'vs' },
+			// The shader composites the tint itself and discards untouched
+			// pixels, so it writes final color — no blend state.
+			fragment: {
+				module,
+				entryPoint: 'fs',
+				targets: [{ format: presentationFormat }],
 			},
-			{
-				binding: 1,
-				visibility: GPUShaderStage.FRAGMENT,
-				texture: { sampleType: 'float' },
-			},
-			{
-				binding: 2,
-				visibility: GPUShaderStage.FRAGMENT,
-				texture: { sampleType: 'depth' },
-			},
-			{
-				binding: 3,
-				visibility: GPUShaderStage.FRAGMENT,
-				sampler: { type: 'filtering' },
-			},
-		],
-	});
-
-	const pipeline = device.createRenderPipeline({
-		label: 'crush beam pipeline',
-		layout: device.createPipelineLayout({
-			bindGroupLayouts: [bindGroupLayout],
-		}),
-		vertex: { module, entryPoint: 'vs' },
-		// The shader composites the tint itself and discards untouched
-		// pixels, so it writes final color — no blend state.
-		fragment: {
-			module,
-			entryPoint: 'fs',
-			targets: [{ format: presentationFormat }],
-		},
-		primitive: { topology: 'triangle-list' },
+			primitive: { topology: 'triangle-list' },
+		});
 	});
 
 	const uniformBuffer = device.createBuffer({
@@ -147,8 +160,8 @@ export function initCrushBeamRenderer(
 	});
 
 	return {
-		pipeline,
-		bindGroupLayout,
+		pipelines,
+		bindGroupLayouts,
 		uniformBuffer,
 		f32: new Float32Array(backing),
 		u32: new Uint32Array(backing),
@@ -198,7 +211,7 @@ export function drawCrushBeams(
 	if (!renderer.bindGroup || renderer.boundDepth !== depthTexture) {
 		renderer.bindGroup = device.createBindGroup({
 			label: 'crush beam bind group',
-			layout: renderer.bindGroupLayout,
+			layout: renderer.bindGroupLayouts[depthTexture.sampleCount],
 			entries: [
 				{ binding: 0, resource: { buffer: renderer.uniformBuffer } },
 				{ binding: 1, resource: sceneCopy.createView() },
@@ -260,7 +273,7 @@ export function drawCrushBeams(
 			},
 		],
 	});
-	pass.setPipeline(renderer.pipeline);
+	pass.setPipeline(renderer.pipelines[depthTexture.sampleCount]);
 	pass.setBindGroup(0, renderer.bindGroup);
 	pass.draw(3);
 	pass.end();

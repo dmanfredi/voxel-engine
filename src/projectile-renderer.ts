@@ -17,19 +17,24 @@
  * vertex without reading them.
  */
 
+import { msaaVariants } from './render-config';
+import {
+	RENDER_MODE_WGSL,
+	SHARED_UNIFORMS_WGSL,
+	SRGB_TO_LINEAR_WGSL,
+	TONEMAP_WGSL,
+} from './shader/shared';
+import { SUN_DIRECTION_WGSL } from './lighting';
 import { createBeveledCube } from './cube';
 
 const PROJECTILE_UNIFORM_SIZE = 64; // mat4x4f only
 
 const projectileShader = /*wgsl*/ `
-	struct Uniforms {
-		matrix: mat4x4f,
-		eyePosition: vec3f,
-		shininess: f32,
-		specularStrength: f32,
-		fogStart: f32,
-		fogEnd: f32,
-	}
+	${SHARED_UNIFORMS_WGSL}
+	${RENDER_MODE_WGSL}
+	${SRGB_TO_LINEAR_WGSL}
+	${TONEMAP_WGSL}
+	${SUN_DIRECTION_WGSL}
 
 	struct InstanceUniforms {
 		model: mat4x4f,
@@ -51,7 +56,6 @@ const projectileShader = /*wgsl*/ `
 	// CSS "skyblue" (135, 206, 235). Hardcoded; promote to an
 	// instance uniform when projectiles need per-tool colors.
 	const COLOR = vec3f(0.529, 0.808, 0.922);
-	const LIGHT_DIR = vec3f(-0.387, 0.730, 0.563);
 	const AMBIENT = 0.5;
 
 	@vertex fn vs(vert: Vertex) -> VSOutput {
@@ -69,12 +73,23 @@ const projectileShader = /*wgsl*/ `
 		let n = normalize(inp.normal);
 		let diffuse = max(dot(n, LIGHT_DIR), 0.0);
 		let brightness = AMBIENT + (1.0 - AMBIENT) * diffuse;
-		return vec4f(COLOR * brightness, 1.0);
+		if (uni.renderMode == RENDER_MODE_ALBEDO) {
+			return vec4f(srgbToLinear(COLOR), 1.0);
+		}
+		if (uni.renderMode == RENDER_MODE_AO) {
+			return vec4f(1.0);
+		}
+		if (uni.renderMode == RENDER_MODE_LIGHTING) {
+			return vec4f(srgbToLinear(vec3f(brightness)), 1.0);
+		}
+		// Preserve the authored perceptual shading before entering the linear pipeline.
+		let linearColor = srgbToLinear(COLOR * brightness);
+		return vec4f(applyTonemap(linearColor, uni.exposure, uni.tonemapMode), 1.0);
 	}
 `;
 
 export interface ProjectileRenderer {
-	pipeline: GPURenderPipeline;
+	pipelines: Record<number, GPURenderPipeline>;
 	/** Shared with the main voxel pipeline — VP matrix lives in binding 0. */
 	sharedBindGroup0: GPUBindGroup;
 	group1Layout: GPUBindGroupLayout;
@@ -97,7 +112,7 @@ export interface ProjectileRenderData {
 
 export function initProjectileRenderer(
 	device: GPUDevice,
-	presentationFormat: GPUTextureFormat,
+	targetFormat: GPUTextureFormat,
 	mainGroup0BGL: GPUBindGroupLayout,
 	sharedBindGroup0: GPUBindGroup,
 ): ProjectileRenderer {
@@ -121,50 +136,52 @@ export function initProjectileRenderer(
 		bindGroupLayouts: [mainGroup0BGL, group1Layout],
 	});
 
-	const pipeline = device.createRenderPipeline({
-		label: 'projectile pipeline',
-		layout: pipelineLayout,
-		vertex: {
-			module,
-			entryPoint: 'vs',
-			buffers: [
-				{
-					// Stride matches entity meshes: pos(3) + normal(3) + uv(2)
-					// = 32 bytes. We only declare pos and normal attributes —
-					// the trailing UV bytes are strided over but never read.
-					arrayStride: 32,
-					attributes: [
-						{
-							shaderLocation: 0,
-							offset: 0,
-							format: 'float32x3',
-						},
-						{
-							shaderLocation: 1,
-							offset: 12,
-							format: 'float32x3',
-						},
-					],
-				},
-			],
-		},
-		fragment: {
-			module,
-			entryPoint: 'fs',
-			targets: [{ format: presentationFormat }],
-		},
-		primitive: { cullMode: 'back' },
-		depthStencil: {
-			depthWriteEnabled: true,
-			depthCompare: 'less',
-			format: 'depth24plus',
-		},
-	});
-
+	const pipelines = msaaVariants((sampleCount) =>
+		device.createRenderPipeline({
+			label: 'projectile pipeline',
+			layout: pipelineLayout,
+			vertex: {
+				module,
+				entryPoint: 'vs',
+				buffers: [
+					{
+						// Stride matches entity meshes: pos(3) + normal(3) + uv(2)
+						// = 32 bytes. We only declare pos and normal attributes —
+						// the trailing UV bytes are strided over but never read.
+						arrayStride: 32,
+						attributes: [
+							{
+								shaderLocation: 0,
+								offset: 0,
+								format: 'float32x3',
+							},
+							{
+								shaderLocation: 1,
+								offset: 12,
+								format: 'float32x3',
+							},
+						],
+					},
+				],
+			},
+			fragment: {
+				module,
+				entryPoint: 'fs',
+				targets: [{ format: targetFormat }],
+			},
+			primitive: { cullMode: 'back' },
+			depthStencil: {
+				depthWriteEnabled: true,
+				depthCompare: 'less',
+				format: 'depth24plus',
+			},
+			multisample: { count: sampleCount },
+		}),
+	);
 	const mesh = createBeveledCube();
 
 	return {
-		pipeline,
+		pipelines,
 		sharedBindGroup0,
 		group1Layout,
 		cubeVertices: mesh.vertices,
@@ -219,9 +236,10 @@ export function drawProjectiles(
 	pass: GPURenderPassEncoder,
 	renderer: ProjectileRenderer,
 	projectiles: ProjectileRenderData[],
+	sampleCount: number,
 ): void {
 	if (projectiles.length === 0) return;
-	pass.setPipeline(renderer.pipeline);
+	pass.setPipeline(renderer.pipelines[sampleCount]);
 	pass.setBindGroup(0, renderer.sharedBindGroup0);
 	for (const p of projectiles) {
 		pass.setBindGroup(1, p.bindGroup);

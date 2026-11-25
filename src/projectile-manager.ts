@@ -484,8 +484,8 @@ export class ProjectileManager {
 		updateProjectileTransform(this.device.queue, rd, this.modelScratch);
 	}
 
-	draw(pass: GPURenderPassEncoder): void {
-		drawProjectiles(pass, this.renderer, this.renderDatas);
+	draw(pass: GPURenderPassEncoder, sampleCount: number): void {
+		drawProjectiles(pass, this.renderer, this.renderDatas, sampleCount);
 	}
 
 	/**

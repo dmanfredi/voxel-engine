@@ -231,3 +231,18 @@ export class World {
 		return padded;
 	}
 }
+
+/**
+ * The image of a wrapped horizontal coordinate that lies nearest `reference` —
+ * where something at `value` appears to a viewer there.
+ */
+export function nearestWrapImage(
+	value: number,
+	reference: number,
+	worldWidth: number,
+): number {
+	const d = value - reference;
+	if (d > worldWidth / 2) return value - worldWidth;
+	if (d < -worldWidth / 2) return value + worldWidth;
+	return value;
+}

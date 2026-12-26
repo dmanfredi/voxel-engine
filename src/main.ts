@@ -46,6 +46,7 @@ import { initToolbar } from './toolbar';
 import { ProjectileManager } from './projectile-manager';
 import { initProjectileRenderer } from './projectile-renderer';
 import { initCrushBeamRenderer, drawCrushBeams } from './crush-beam-renderer';
+import { HEAT_SCAR_UNIFORM_FLOATS } from './heat-scar';
 import { canFire, tickToolCooldowns, type Tool } from './tool';
 import {
 	createVoidFloorState,
@@ -97,10 +98,6 @@ let cameraPitch = 0;
 let currentHit: RaycastHit | null = null;
 const MAX_REACH = 100; // 10 blocks
 const DEBUG_SPAWN_REACH = 2000; // raycast reach for the debug enemy spawner
-// Debug "Test crush" drop point, in blocks: the cube's center ahead of the
-// player along the view, and its underside above the player's feet.
-const TEST_CRUSH_AHEAD_BLOCKS = 5;
-const TEST_CRUSH_UP_BLOCKS = 30;
 // Distance under which LMB fires parallel to cameraFront instead of
 // aiming at the crosshair-hit point. See fireLMB for the rationale.
 const PARALLEL_FIRE_RANGE = 50;
@@ -229,6 +226,11 @@ async function main(): Promise<void> {
 				binding: 6,
 				visibility: GPUShaderStage.FRAGMENT,
 				texture: { sampleType: 'depth', viewDimension: '2d' },
+			},
+			{
+				binding: 7,
+				visibility: GPUShaderStage.FRAGMENT,
+				buffer: { type: 'uniform' },
 			},
 		],
 	});
@@ -421,6 +423,13 @@ async function main(): Promise<void> {
 		usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
 	});
 	const uniformValues = new Float32Array(uniformBufferSize / 4);
+
+	const heatScarValues = new Float32Array(HEAT_SCAR_UNIFORM_FLOATS);
+	const heatScarBuffer = device.createBuffer({
+		label: 'heat scars',
+		size: heatScarValues.byteLength,
+		usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+	});
 	const terrainShadows = initTerrainShadows(
 		device,
 		chunkOffsetBGL,
@@ -615,6 +624,7 @@ async function main(): Promise<void> {
 			},
 			{ binding: 5, resource: terrainShadows.sampler },
 			{ binding: 6, resource: terrainShadows.view },
+			{ binding: 7, resource: { buffer: heatScarBuffer } },
 		],
 	});
 
@@ -1524,28 +1534,6 @@ async function main(): Promise<void> {
 				z,
 			});
 		},
-		onTestCrush: (material, size) => {
-			// Horizontal view direction; straight up/down falls back to -Z.
-			const flat = Math.hypot(cameraFront[0], cameraFront[2]);
-			const dx = flat > 1e-6 ? cameraFront[0] / flat : 0;
-			const dz = flat > 1e-6 ? cameraFront[2] / flat : -1;
-			const ahead = TEST_CRUSH_AHEAD_BLOCKS * BLOCK_SIZE;
-			const feetY = cameraPos[1] - playerHeight;
-			// Snap to the block grid so the locked column lines up with the
-			// cube's footprint and underside, as it does for a perched cube.
-			const snap = (v: number) =>
-				Math.round((v - size) / BLOCK_SIZE) * BLOCK_SIZE + size;
-			const id = entityManager.spawn({
-				shape: Shape.Cube,
-				material,
-				role: Role.Crush,
-				size,
-				x: snap(cameraPos[0] + dx * ahead),
-				y: snap(feetY + TEST_CRUSH_UP_BLOCKS * BLOCK_SIZE + size),
-				z: snap(cameraPos[2] + dz * ahead),
-			});
-			entityManager.debugBeginCrush(id);
-		},
 	});
 	function render(): void {
 		stats.begin();
@@ -1660,6 +1648,15 @@ async function main(): Promise<void> {
 		uniformValues[65] = debuggerParams.faceBottom;
 		uniformValues[66] = debuggerParams.faceNorth;
 		device.queue.writeBuffer(uniformBuffer, 0, uniformValues);
+
+		entityManager.heatScars.pack(
+			heatScarValues,
+			cameraPos[0],
+			cameraPos[2],
+			worldWrapWidth,
+			BLOCK_SIZE,
+		);
+		device.queue.writeBuffer(heatScarBuffer, 0, heatScarValues);
 
 		// Compute and upload per-chunk wrap offsets, shadow caster fade, and
 		// shadow wrap-image selection.
@@ -1822,7 +1819,7 @@ async function main(): Promise<void> {
 				depthTexture,
 				viewProjectionMatrix,
 				eyePos,
-				entityManager.collectCrushBeams(),
+				entityManager.collectCrushBeams(cameraPos[0], cameraPos[2]),
 			);
 		}
 

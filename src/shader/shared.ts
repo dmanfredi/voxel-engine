@@ -281,3 +281,32 @@ export const SRGB_TO_LINEAR_WGSL = /* wgsl */ `
 		);
 	}
 `;
+
+/** Hash and smooth 3D value noise, both in [0, 1]. Keep inputs small. */
+export const VALUE_NOISE_WGSL = /* wgsl */ `
+	// Dave Hoskins' hash13 — cheap, no trig, stable for small inputs.
+	fn hash13(p: vec3f) -> f32 {
+		var q = fract(p * 0.1031);
+		q += dot(q, q.zyx + 31.32);
+		return fract((q.x + q.y) * q.z);
+	}
+
+	fn valueNoise(p: vec3f) -> f32 {
+		let i = floor(p);
+		let f = fract(p);
+		let u = f * f * (3.0 - 2.0 * f);
+		let n000 = hash13(i);
+		let n100 = hash13(i + vec3f(1.0, 0.0, 0.0));
+		let n010 = hash13(i + vec3f(0.0, 1.0, 0.0));
+		let n110 = hash13(i + vec3f(1.0, 1.0, 0.0));
+		let n001 = hash13(i + vec3f(0.0, 0.0, 1.0));
+		let n101 = hash13(i + vec3f(1.0, 0.0, 1.0));
+		let n011 = hash13(i + vec3f(0.0, 1.0, 1.0));
+		let n111 = hash13(i + vec3f(1.0, 1.0, 1.0));
+		return mix(
+			mix(mix(n000, n100, u.x), mix(n010, n110, u.x), u.y),
+			mix(mix(n001, n101, u.x), mix(n011, n111, u.x), u.y),
+			u.z,
+		);
+	}
+`;

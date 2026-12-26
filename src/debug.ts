@@ -67,8 +67,6 @@ export interface DebugHooks {
 		size: number,
 		traits: readonly Trait[],
 	) => void;
-	/** Drop a cube near the player that starts its crush immediately. */
-	onTestCrush: (material: Material, size: number) => void;
 }
 
 let pane: Pane | null = null;
@@ -366,9 +364,5 @@ export function BuildDebug(hooks: DebugHooks): void {
 			spawnParams.size,
 			traits,
 		);
-	});
-	// Tuning aid for the crush telegraph — uses the Material and Size above.
-	spawnFolder.addButton({ title: 'Test crush' }).on('click', () => {
-		hooks.onTestCrush(spawnParams.material, spawnParams.size);
 	});
 }

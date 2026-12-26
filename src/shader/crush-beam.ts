@@ -1,3 +1,5 @@
+import { VALUE_NOISE_WGSL } from './shared';
+
 // Crush telegraph — heat shimmer over the lane a Crush cube is about to carve.
 // A full-screen composite, not geometry: each pixel intersects its view ray
 // with every beam's column (slab test, no marching), clips it by scene depth,
@@ -64,31 +66,7 @@ export function buildCrushBeamShader(sampleCount: number): string {
 		return vec4f(p[v], 0.0, 1.0);
 	}
 
-	// Dave Hoskins' hash13 — cheap, no trig, stable for small inputs.
-	fn hash13(p: vec3f) -> f32 {
-		var q = fract(p * 0.1031);
-		q += dot(q, q.zyx + 31.32);
-		return fract((q.x + q.y) * q.z);
-	}
-
-	fn valueNoise(p: vec3f) -> f32 {
-		let i = floor(p);
-		let f = fract(p);
-		let u = f * f * (3.0 - 2.0 * f);
-		let n000 = hash13(i);
-		let n100 = hash13(i + vec3f(1.0, 0.0, 0.0));
-		let n010 = hash13(i + vec3f(0.0, 1.0, 0.0));
-		let n110 = hash13(i + vec3f(1.0, 1.0, 0.0));
-		let n001 = hash13(i + vec3f(0.0, 0.0, 1.0));
-		let n101 = hash13(i + vec3f(1.0, 0.0, 1.0));
-		let n011 = hash13(i + vec3f(0.0, 1.0, 1.0));
-		let n111 = hash13(i + vec3f(1.0, 1.0, 1.0));
-		return mix(
-			mix(mix(n000, n100, u.x), mix(n010, n110, u.x), u.y),
-			mix(mix(n001, n101, u.x), mix(n011, n111, u.x), u.y),
-			u.z,
-		);
-	}
+	${VALUE_NOISE_WGSL}
 
 	// Two octaves scrolling at different rates so the field boils rather
 	// than sliding up rigidly. Returns roughly [-1, 1].

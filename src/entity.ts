@@ -20,7 +20,9 @@ import {
 	destroyEntityRenderData,
 } from './entity-renderer';
 import type { EntityRenderer, EntityRenderData } from './entity-renderer';
-import { heatColor, type CrushBeam } from './crush-beam-renderer';
+import type { CrushBeam } from './crush-beam-renderer';
+import { heatColor } from './heat';
+import { HeatScars, type Shaft } from './heat-scar';
 import { entityPhysicsTick } from './sphere-physics';
 import {
 	entityCubePhysicsTick,
@@ -38,7 +40,7 @@ import type { PlayerContext } from './entity-interactions';
 import { entityAITick } from './entity-ai';
 import { cubeAITick } from './cube-ai';
 import { FlowField } from './flow-field';
-import type { World } from './world';
+import { nearestWrapImage, type World } from './world';
 
 // ── Axes ────────────────────────────────────────────────────────────
 
@@ -532,6 +534,8 @@ export class EntityManager {
 	private flowField = new FlowField();
 	private flowFieldDirty = false;
 	private flowFieldRebuildTimer = 0;
+	/** Shafts still glowing from a carve. Advanced here, drawn by the terrain shader. */
+	readonly heatScars = new HeatScars();
 
 	constructor(renderer: EntityRenderer, device: GPUDevice, world: World) {
 		this.renderer = renderer;
@@ -722,6 +726,8 @@ export class EntityManager {
 			maxBZ: number,
 		) => void,
 	): void {
+		this.heatScars.update(dt);
+
 		const {
 			pos: playerPos,
 			vel: playerVel,
@@ -1162,15 +1168,13 @@ export class EntityManager {
 
 	/**
 	 * Telegraph columns to render this frame — one per crushing cube in its
-	 * telegraph or the post-carve fade. Geometry comes straight from the locked
-	 * `CrushState` column. The red tint and shimmer ramp with telegraph
-	 * progress so the lane heats up; the carve flashes it white-hot and it
-	 * cools to nothing. World wrap is ignored (the
-	 * column sits right over the player, never across the seam — same
-	 * pragmatism as the void floor).
+	 * telegraph or the post-carve flash. Geometry comes straight from the locked
+	 * `CrushState` column, placed at the wrap image nearest the camera. The red
+	 * tint and shimmer ramp with telegraph progress so the lane heats up; the
+	 * carve flashes it white-hot and it cools to nothing.
 	 */
-	collectCrushBeams(): CrushBeam[] {
-		const bs = this.world.blockSize;
+	collectCrushBeams(cameraX: number, cameraZ: number): CrushBeam[] {
+		const ww = this.world.widthChunks * CHUNK_SIZE * this.world.blockSize;
 		const beams: CrushBeam[] = [];
 		for (const e of this.entities) {
 			const crush = e.crush;
@@ -1202,12 +1206,11 @@ export class EntityManager {
 				color = [r, g, b, CRUSH_FLASH_INTENSITY * heat];
 				shimmer = CRUSH_BEAM_SHIMMER_MAX * (1 - cooled);
 			}
+			const shaft = this.crushShaft(crush);
 			beams.push({
-				centerX: (crush.bx0 + crush.n / 2) * bs,
-				centerZ: (crush.bz0 + crush.n / 2) * bs,
-				halfWidth: (crush.n * bs) / 2,
-				topY: (crush.byHigh + 1) * bs,
-				bottomY: crush.byLow * bs,
+				...shaft,
+				centerX: nearestWrapImage(shaft.centerX, cameraX, ww),
+				centerZ: nearestWrapImage(shaft.centerZ, cameraZ, ww),
 				shimmer,
 				// The carve resets `elapsed`; offset so the noise doesn't jump.
 				time: telegraph
@@ -1483,16 +1486,6 @@ export class EntityManager {
 	}
 
 	/**
-	 * Debug tuning aid: commit a cube to its crush payload immediately,
-	 * skipping the perch check. Game logic never calls this.
-	 */
-	debugBeginCrush(id: number): void {
-		const entity = this.entities.find((e) => e.id === id);
-		if (entity?.shape !== Shape.Cube || entity.crush !== null) return;
-		this.beginCrush(entity);
-	}
-
-	/**
 	 * Begin the crush payload: lock the carve column (block coords) from the
 	 * cube's current footprint and enter the telegraph phase. Locking here is
 	 * what lets the eventual carve match exactly what the beam advertised —
@@ -1515,6 +1508,18 @@ export class EntityManager {
 		};
 	}
 
+	/** The locked carve column in world coords, at its canonical position. */
+	private crushShaft(crush: CrushState): Shaft {
+		const bs = this.world.blockSize;
+		return {
+			centerX: (crush.bx0 + crush.n / 2) * bs,
+			centerZ: (crush.bz0 + crush.n / 2) * bs,
+			halfWidth: (crush.n * bs) / 2,
+			topY: (crush.byHigh + 1) * bs,
+			bottomY: crush.byLow * bs,
+		};
+	}
+
 	/**
 	 * Advance the crush sequence one tick. Telegraph just runs the clock; on
 	 * expiry it carves the column (hitting a player caught inside), then the
@@ -1534,6 +1539,7 @@ export class EntityManager {
 		if (crush.phase === 'telegraph') {
 			if (crush.elapsed >= CRUSH_TELEGRAPH_SECONDS) {
 				this.crushCarve(entity, crush, player, ww, onRegionChanged);
+				this.heatScars.add(this.crushShaft(crush));
 				crush.phase = 'plummet';
 				crush.elapsed = 0;
 			}

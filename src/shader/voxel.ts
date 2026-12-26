@@ -1,4 +1,5 @@
 import { SUN_DIRECTION_WGSL } from '../lighting';
+import { HEAT_SCAR_WGSL } from './heat-scar';
 import { SHADOW_MAP_SIZE } from '../shadow';
 import {
 	buildMaterialLUT,
@@ -8,6 +9,7 @@ import {
 	SKY_SAMPLE_WGSL,
 	SPECULAR_WGSL,
 	TONEMAP_WGSL,
+	VALUE_NOISE_WGSL,
 } from './shared';
 
 const SHADOW_TEXEL_SIZE = (1 / SHADOW_MAP_SIZE).toFixed(12);
@@ -23,6 +25,8 @@ const VoxelShader = /*wgsl*/ `
 	const SHADOW_TEXEL_SIZE = vec2f(${SHADOW_TEXEL_SIZE}, ${SHADOW_TEXEL_SIZE});
 
 	${SHARED_UNIFORMS_WGSL}
+	${VALUE_NOISE_WGSL}
+	${HEAT_SCAR_WGSL}
 
 	struct Vertex {
 		@location(0) position: vec4f,
@@ -185,7 +189,8 @@ const VoxelShader = /*wgsl*/ `
 			return vec4f(lighting.light, 1.0);
 		}
 
-		let final_color = texColor.rgb * lighting.light + lighting.specular;
+		let final_color = texColor.rgb * lighting.light + lighting.specular
+			+ heatScarGlow(vsOut.worldPos);
 		let fogged = mix(lighting.fogColor, final_color, lighting.fogFactor);
 		let mapped = applyTonemap(fogged, uni.exposure, uni.tonemapMode);
 		return vec4f(mapped, texColor.a);

@@ -88,6 +88,8 @@ Relevant files:
 - `src/entity-physics-shared.ts`: shared physics constants.
 - `src/entity-renderer.ts`: shared entity pipeline and per-entity uniforms/tints.
 - `src/crush-beam-renderer.ts`: Crush lane telegraph rendering.
+- `src/heat-scar.ts`: shafts still glowing after a Crush carve; a list that outlives the cube that cut them.
+- `src/heat.ts`: the heat color scale shared by the crush flash and glowing terrain.
 
 Any terrain mutation that affects navigation must invalidate the flow field. Batch invalidation and remeshing for multi-cell operations rather than notifying once per cell.
 
@@ -137,6 +139,8 @@ Multi-cell/rate-based placers such as `GrowthManager` use `cellIsFree()` to test
 WGSL is stored in TypeScript strings. `src/shader/shared.ts` owns the shared uniform struct, block-material LUT generation, sky sampling, split specular, face lighting, and tonemap helpers. Render/debug mode constants come from `src/render-config.ts`. Every sky read uses `SKY_SAMPLE_WGSL` so dome, fog, and reflection intensity stay consistent.
 
 Terrain lighting (`src/shader/voxel.ts`) is authored in linear space: ambient color times ambient level times AO, plus sun color times sun intensity times a six-face lighting table times shadow visibility. `aoDirect` controls AO on direct light. `FACE_LIGHT_WGSL` evaluates the table with squared-normal blending, giving exact axis-aligned values and smooth arbitrary-normal interpolation. PCF shadow sampling removes only direct sunlight.
+
+`src/shader/heat-scar.ts` adds emitted light to terrain near fresh Crush carves, before fog and tonemapping. It is per-fragment from group 0 binding 7 and needs nothing from the mesher or vertex format. Entities do not receive it.
 
 `SPECULAR_WGSL` separates a shadow-gated white Blinn-Phong sun glint from a Fresnel sky mirror. Per-material reflectivity scales the mirror, and roughness selects the cubemap mip. These are box-filtered mips, not a GGX prefilter. Tonemapping follows lighting and sky-sampled fog; the debug panel exposes curve, exposure, and sky intensity.
 
